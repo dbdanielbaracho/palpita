@@ -318,7 +318,7 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS email_code_sent_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
 `;
 
-// v3.9: entrar com Apple (como na Kalshi)
+// v3.9: coluna reservada (login com Apple foi removido na v3.9.1; a coluna fica vazia)
 const SCHEMA_V11 = `
 ALTER TABLE users ADD COLUMN IF NOT EXISTS apple_sub TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_apple_sub ON users(apple_sub) WHERE apple_sub IS NOT NULL;

@@ -82,11 +82,7 @@ let providers = null;
 async function getProviders() { if (!providers) { try { providers = await api('/auth/providers'); } catch { providers = {}; } } return providers; }
 const GOOGLE_ERR = { google_off: 'O login com Google ainda não está ativo.', google_cancelado: 'Login com Google cancelado.',
   google_estado: 'A sessão de login expirou. Tente de novo.', google_falhou: 'Não foi possível entrar com o Google. Tente de novo.',
-  google_email: 'Sua conta Google não tem e-mail confirmado.',
-  apple_off: 'O login com Apple ainda não está ativo.', apple_cancelado: 'Login com Apple cancelado.',
-  apple_estado: 'A sessão de login expirou. Tente de novo.', apple_falhou: 'Não foi possível entrar com a Apple. Tente de novo.',
-  apple_email: 'A Apple não informou um e-mail. Tente de novo e permita compartilhar (ou ocultar) o e-mail.' };
-const APPLE_SVG = '<svg width="18" height="18" viewBox="0 0 814 1000" aria-hidden="true"><path fill="currentColor" d="M788 341c-6 4-108 62-108 190 0 149 131 201 135 203-1 3-21 72-69 142-43 62-88 124-156 124s-86-40-165-40c-77 0-104 41-167 41s-106-57-156-128C44 790 0 669 0 554c0-185 120-283 239-283 63 0 115 41 155 41 38 0 97-44 168-44 27 0 124 3 188 73zM554 159c30-35 51-84 51-133 0-7-1-14-2-19-48 2-106 32-141 73-27 31-53 80-53 130 0 8 1 15 2 18 3 1 9 2 14 2 43 0 97-29 129-71z"/></svg>';
+  google_email: 'Sua conta Google não tem e-mail confirmado.' };
 const GOOGLE_SVG = '<svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>';
 $('#bonusBtn').onclick = async () => {
   try { const r = await api('/bonus', { method: 'POST' }); toast(`Bônus diário: +${F(r.amount)} Fichas!`); await refreshMe(); current?.refresh?.(); }
@@ -622,8 +618,7 @@ async function pageAuth(params) {
     app.innerHTML = `<div class="card auth-box"><h2>${reg ? 'Criar conta' : 'Entrar'}</h2>
       <p class="sub">${reg ? 'Ganhe 1.000 Fichas para começar.' : 'Bem-vindo de volta!'}</p>
       ${prov.google ? `<a class="btn btn-google btn-block" href="/api/auth/google?voltar=${back}">${GOOGLE_SVG}<span>Continuar com Google</span></a>` : ''}
-      ${prov.apple ? `<a class="btn btn-apple btn-block" href="/api/auth/apple?voltar=${back}" style="margin-top:8px">${APPLE_SVG}<span>Continuar com Apple</span></a>` : ''}
-      ${prov.google || prov.apple ? '<div class="or"><span>ou com e-mail</span></div>' : ''}
+      ${prov.google ? '<div class="or"><span>ou com e-mail</span></div>' : ''}
       ${gErr ? `<div class="err">${esc(gErr)}</div>` : ''}
       <form id="authForm">
         ${reg ? '<label for="name">Nome</label><input id="name" required autocomplete="name">' : ''}

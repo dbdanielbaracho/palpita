@@ -79,7 +79,7 @@ async function currentUser(req) {
     try { uid = jwt.verify(req.cookies.session, JWT_SECRET).uid; } catch { uid = null; }
   }
   if (!uid) return null;
-  const { rows } = await pool.query('SELECT id, name, email, balance, is_admin, is_bot, email_verified, google_sub, apple_sub, avatar_url, password_hash FROM users WHERE id=$1', [uid]);
+  const { rows } = await pool.query('SELECT id, name, email, balance, is_admin, is_bot, email_verified, google_sub, avatar_url, password_hash FROM users WHERE id=$1', [uid]);
   const u = rows[0];
   return u && !u.is_bot ? u : null;
 }
@@ -138,10 +138,8 @@ app.post('/api/login', wrap(async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   const { rows } = await pool.query('SELECT * FROM users WHERE email=$1 AND is_bot=FALSE', [email]);
   const u = rows[0];
-  if (u && NO_PASSWORD(u.password_hash)) {
-    const via = u.apple_sub && !u.google_sub ? 'Apple' : 'Google';
-    throw new HttpError(401, `Esta conta entra pela ${via === 'Apple' ? 'Apple' : 'conta Google'}. Clique em "Continuar com ${via}" (ou use "Esqueci minha senha" para criar uma senha).`);
-  }
+  if (u && NO_PASSWORD(u.password_hash))
+    throw new HttpError(401, 'Esta conta entra pelo Google. Clique em "Continuar com Google" (ou use "Esqueci minha senha" para criar uma senha).');
   if (!u || !(await bcrypt.compare(String(req.body.password || ''), u.password_hash))) throw new HttpError(401, 'E-mail ou senha incorretos.');
   if (ADMIN_EMAILS.includes(email) && !u.is_admin) await pool.query('UPDATE users SET is_admin=TRUE WHERE id=$1', [u.id]);
   // Como na Kalshi: com e-mail e senha, além da senha é preciso o código enviado ao e-mail
@@ -228,10 +226,7 @@ app.post('/api/email/resend', auth, wrap(async (req, res) => {
 // ---------- entrar com Google (OpenID Connect, fluxo pelo servidor) ----------
 const GOOGLE_ID = process.env.GOOGLE_CLIENT_ID || '', GOOGLE_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
 const googleRedirect = req => `${baseUrl(req)}/api/auth/google/callback`;
-const APPLE = { id: process.env.APPLE_CLIENT_ID || '', team: process.env.APPLE_TEAM_ID || '', kid: process.env.APPLE_KEY_ID || '',
-  key: (process.env.APPLE_PRIVATE_KEY || '').replace(/\\n/g, '\n') };
-const APPLE_ON = () => !!(APPLE.id && APPLE.team && APPLE.kid && APPLE.key);
-app.get('/api/auth/providers', (req, res) => res.json({ google: !!(GOOGLE_ID && GOOGLE_SECRET), apple: APPLE_ON(), email_code: MAIL_ON() }));
+app.get('/api/auth/providers', (req, res) => res.json({ google: !!(GOOGLE_ID && GOOGLE_SECRET), email_code: MAIL_ON() }));
 app.get('/api/auth/google', (req, res) => {
   if (!GOOGLE_ID || !GOOGLE_SECRET) return res.redirect('/#/entrar?erro=google_off');
   const state = crypto.randomBytes(16).toString('hex');
@@ -265,10 +260,10 @@ app.get('/api/auth/google/callback', wrap(async (req, res) => {
   res.redirect('/' + back);
 }));
 
-// Encontra ou cria a conta de quem entrou pelo Google ou pela Apple.
-// O provedor já confirmou o e-mail, então a conta nasce confirmada (como na Kalshi).
+// Encontra ou cria a conta de quem entrou pelo Google.
+// O Google já confirmou o e-mail, então a conta nasce confirmada (como na Kalshi).
 async function oauthUser(col, sub, emailRaw, nameRaw, picture) {
-  if (!['google_sub', 'apple_sub'].includes(col)) throw new Error('coluna inválida');
+  if (col !== 'google_sub') throw new Error('coluna inválida');
   const email = String(emailRaw).toLowerCase(), name = String(nameRaw || email.split('@')[0]).trim().slice(0, 60) || 'Palpiteiro';
   let u = (await pool.query(`SELECT * FROM users WHERE ${col}=$1 AND is_bot=FALSE`, [sub])).rows[0];
   if (!u) {
@@ -290,51 +285,6 @@ async function oauthUser(col, sub, emailRaw, nameRaw, picture) {
   return u;
 }
 
-// ---------- entrar com Apple (Sign in with Apple, fluxo web pelo servidor) ----------
-// Precisa de conta paga no Apple Developer: Services ID (APPLE_CLIENT_ID), Team ID, Key ID e a chave .p8.
-const appleRedirect = req => `${baseUrl(req)}/api/auth/apple/callback`;
-function appleClientSecret() {
-  return jwt.sign({}, APPLE.key, { algorithm: 'ES256', keyid: APPLE.kid, issuer: APPLE.team, subject: APPLE.id,
-    audience: 'https://appleid.apple.com', expiresIn: '5m' });
-}
-app.get('/api/auth/apple', (req, res) => {
-  if (!APPLE_ON()) return res.redirect('/#/entrar?erro=apple_off');
-  const state = crypto.randomBytes(16).toString('hex'), nonce = crypto.randomBytes(16).toString('hex');
-  // A Apple devolve com um POST vindo do site dela: o cookie precisa ser SameSite=None (só funciona em HTTPS).
-  const opt = { httpOnly: true, sameSite: IS_PROD ? 'none' : 'lax', secure: IS_PROD, maxAge: 10 * 60 * 1000 };
-  res.cookie('a_state', `${state}.${nonce}`, opt);
-  const back = typeof req.query.voltar === 'string' && req.query.voltar.startsWith('#/') ? req.query.voltar.slice(0, 200) : '#/';
-  res.cookie('a_back', back, opt);
-  const q = new URLSearchParams({ client_id: APPLE.id, redirect_uri: appleRedirect(req), response_type: 'code',
-    response_mode: 'form_post', scope: 'name email', state, nonce });
-  res.redirect('https://appleid.apple.com/auth/authorize?' + q);
-});
-app.post('/api/auth/apple/callback', express.urlencoded({ extended: false, limit: '20kb' }), wrap(async (req, res) => {
-  const fail = why => { res.clearCookie('a_state'); return res.redirect(303, '/#/entrar?erro=' + why); };
-  if (!APPLE_ON()) return fail('apple_off');
-  if (req.body.error) return fail(req.body.error === 'user_cancelled_authorize' ? 'apple_cancelado' : 'apple_falhou');
-  const [state, nonce] = String(req.cookies.a_state || '').split('.');
-  if (!state || req.body.state !== state) return fail('apple_estado');
-  const tr = await fetch('https://appleid.apple.com/auth/token', {
-    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ client_id: APPLE.id, client_secret: appleClientSecret(), code: String(req.body.code || ''),
-      grant_type: 'authorization_code', redirect_uri: appleRedirect(req) }),
-  });
-  if (!tr.ok) { console.error('Apple token:', tr.status, await tr.text().catch(() => '')); return fail('apple_falhou'); }
-  // id_token recebido direto da Apple por HTTPS com o nosso segredo: confiável. Conferimos emissor, destinatário, validade e nonce.
-  const c = jwt.decode((await tr.json()).id_token) || {};
-  if (c.iss !== 'https://appleid.apple.com' || c.aud !== APPLE.id || !c.sub || Number(c.exp) * 1000 < Date.now() || (c.nonce && c.nonce !== nonce))
-    return fail('apple_falhou');
-  if (!c.email) return fail('apple_email');
-  // A Apple só manda o nome na primeira vez, num campo "user"
-  let name = '';
-  try { const n = JSON.parse(req.body.user || '{}').name || {}; name = [n.firstName, n.lastName].filter(Boolean).join(' '); } catch { name = ''; }
-  const u = await oauthUser('apple_sub', c.sub, c.email, name, null);
-  setSession(res, u);
-  const back = typeof req.cookies.a_back === 'string' && req.cookies.a_back.startsWith('#/') ? req.cookies.a_back : '#/';
-  res.clearCookie('a_state'); res.clearCookie('a_back');
-  res.redirect(303, '/' + back);
-}));
 
 app.get('/api/me', wrap(async (req, res) => {
   const u = await currentUser(req);
@@ -344,7 +294,7 @@ app.get('/api/me', wrap(async (req, res) => {
   const r = await pool.query(`SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND status='open'`, [u.id]);
   const bonus = (await pool.query(`SELECT (last_bonus_on IS NULL OR last_bonus_on < (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) AS ok FROM users WHERE id=$1`, [u.id])).rows[0].ok;
   res.json({ user: { id: u.id, name: u.name, email: u.email, balance: u.balance, reserved: r.rows[0].r, is_admin: u.is_admin, unread: n.rows[0].n, bonus_available: bonus,
-    email_verified: u.email_verified, google: !!u.google_sub, apple: !!u.apple_sub, avatar_url: u.avatar_url, has_password: !NO_PASSWORD(u.password_hash) }, exchange });
+    email_verified: u.email_verified, google: !!u.google_sub, avatar_url: u.avatar_url, has_password: !NO_PASSWORD(u.password_hash) }, exchange });
 }));
 
 // ---------- bônus diário ----------
@@ -1347,7 +1297,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v3.9 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v3.9.1 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

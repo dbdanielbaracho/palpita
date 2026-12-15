@@ -102,9 +102,3 @@ test('"confiar neste aparelho" pula o código por 30 dias', async () => {
   assert.equal((await c('/me')).user.email, email);
 });
 
-test('Apple: sem credenciais o botão fica desligado', async () => {
-  const p = await client()('/auth/providers');
-  assert.equal(p.apple, false);
-  const r = await client()('/auth/apple');
-  assert.equal(r.status, 302); assert.match(r.location, /erro=apple_off/);
-});
