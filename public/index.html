@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Palpita — Mercados de previsão</title>
+  <meta name="description" content="Faça previsões sobre esportes, economia, música e mais usando Fichas virtuais.">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2310b981'/><text x='16' y='23' font-size='20' font-family='Arial' font-weight='bold' text-anchor='middle' fill='white'>P</text></svg>">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/vendor/chart.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a href="#/" class="logo"><span class="logo-mark">P</span>Palpita</a>
+      <nav class="nav">
+        <a href="#/" data-nav="home">Mercados</a>
+        <a href="#/ranking" data-nav="ranking">Ranking</a>
+        <a href="#/carteira" data-nav="carteira" class="auth-only">Carteira</a>
+        <a href="#/admin" data-nav="admin" class="admin-only">Admin</a>
+      </nav>
+      <div class="top-actions">
+        <button class="icon-btn" id="themeBtn" title="Alternar tema" aria-label="Alternar tema">◐</button>
+        <span class="balance auth-only" id="balance"></span>
+        <a href="#/entrar" class="btn btn-primary guest-only">Entrar</a>
+        <button class="btn btn-ghost auth-only" id="logoutBtn">Sair</button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap" id="app"><div class="loading">Carregando…</div></main>
+  <footer class="wrap footer">Palpita usa apenas Fichas virtuais, sem valor monetário. Nada aqui é aposta com dinheiro real.</footer>
+  <div id="toast" class="toast" role="status"></div>
+</body>
+</html>
