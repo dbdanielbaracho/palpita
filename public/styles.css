@@ -206,6 +206,8 @@ code { padding: 2px 6px; } pre { padding: 12px; overflow-x: auto; }
 /* ---------- v3.8: entrar com Google e confirmação de e-mail ---------- */
 .btn-google { display: flex; align-items: center; justify-content: center; gap: 10px; background: #fff; color: #1f1f1f; border: 1px solid #dadce0; font-weight: 600; }
 [data-theme="dark"] .btn-google { background: #131314; color: #e3e3e3; border-color: #8e918f; }
+.btn-apple { display: flex; align-items: center; justify-content: center; gap: 10px; background: #000; color: #fff; border: 1px solid #000; font-weight: 600; }
+[data-theme="dark"] .btn-apple { background: #fff; color: #000; border-color: #fff; }
 .or { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; margin: 16px 0 4px; }
 .or::before, .or::after { content: ''; flex: 1; height: 1px; background: var(--border); }
 .codein { font-size: 26px; letter-spacing: 10px; text-align: center; font-weight: 700; }

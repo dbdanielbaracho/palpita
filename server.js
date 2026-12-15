@@ -79,7 +79,7 @@ async function currentUser(req) {
     try { uid = jwt.verify(req.cookies.session, JWT_SECRET).uid; } catch { uid = null; }
   }
   if (!uid) return null;
-  const { rows } = await pool.query('SELECT id, name, email, balance, is_admin, is_bot, email_verified, google_sub, avatar_url, password_hash FROM users WHERE id=$1', [uid]);
+  const { rows } = await pool.query('SELECT id, name, email, balance, is_admin, is_bot, email_verified, google_sub, apple_sub, avatar_url, password_hash FROM users WHERE id=$1', [uid]);
   const u = rows[0];
   return u && !u.is_bot ? u : null;
 }
@@ -138,12 +138,64 @@ app.post('/api/login', wrap(async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   const { rows } = await pool.query('SELECT * FROM users WHERE email=$1 AND is_bot=FALSE', [email]);
   const u = rows[0];
-  if (u && u.password_hash.startsWith('google:'))
-    throw new HttpError(401, 'Esta conta entra pelo Google. Clique em "Continuar com Google" (ou use "Esqueci minha senha" para criar uma senha).');
+  if (u && NO_PASSWORD(u.password_hash)) {
+    const via = u.apple_sub && !u.google_sub ? 'Apple' : 'Google';
+    throw new HttpError(401, `Esta conta entra pela ${via === 'Apple' ? 'Apple' : 'conta Google'}. Clique em "Continuar com ${via}" (ou use "Esqueci minha senha" para criar uma senha).`);
+  }
   if (!u || !(await bcrypt.compare(String(req.body.password || ''), u.password_hash))) throw new HttpError(401, 'E-mail ou senha incorretos.');
   if (ADMIN_EMAILS.includes(email) && !u.is_admin) await pool.query('UPDATE users SET is_admin=TRUE WHERE id=$1', [u.id]);
+  // Como na Kalshi: com e-mail e senha, além da senha é preciso o código enviado ao e-mail
+  // (a não ser que este aparelho tenha sido marcado como confiável nos últimos 30 dias).
+  if (MAIL_ON() && u.email_verified && !trustedDevice(req, u.id)) {
+    const r = await sendVerifyCode(u, 'login');
+    res.cookie('mfa', jwt.sign({ uid: u.id, p: 'mfa' }, JWT_SECRET, { expiresIn: '15m' }),
+      { httpOnly: true, sameSite: 'lax', secure: IS_PROD, maxAge: 15 * 60 * 1000 });
+    const out = { ok: true, mfa: true, email: maskEmail(u.email) };
+    if (process.env.NODE_ENV === 'test') out.devCode = r.code;
+    return res.json(out);
+  }
   setSession(res, u);
   res.json({ ok: true });
+}));
+
+// ---------- código de segurança no login ----------
+const NO_PASSWORD = h => /^(google|oauth):/.test(h || '');
+function maskEmail(e) { const [a, d] = String(e).split('@'); return (a.length <= 2 ? a[0] + '*' : a.slice(0, 2) + '*'.repeat(Math.min(a.length - 2, 6))) + '@' + d; }
+function trustedDevice(req, uid) {
+  try { const t = jwt.verify(req.cookies.trusted || '', JWT_SECRET); return t.p === 'trust' && t.uid === uid; } catch { return false; }
+}
+async function mfaUser(req) {
+  let uid = null;
+  try { const t = jwt.verify(req.cookies.mfa || '', JWT_SECRET); if (t.p === 'mfa') uid = t.uid; } catch { uid = null; }
+  if (!uid) throw new HttpError(401, 'A etapa de login expirou. Digite seu e-mail e senha de novo.');
+  return (await pool.query('SELECT * FROM users WHERE id=$1 AND is_bot=FALSE', [uid])).rows[0];
+}
+app.post('/api/login/code', wrap(async (req, res) => {
+  rateLimit(req);
+  const u = await mfaUser(req);
+  const code = String(req.body.code || '').replace(/\D/g, '');
+  if (!u.email_code_hash || new Date(u.email_code_expires) <= new Date()) throw new HttpError(400, 'O código venceu. Peça um novo.');
+  if (u.email_code_attempts >= 5) throw new HttpError(429, 'Muitas tentativas erradas. Peça um novo código.');
+  if (codeHash(u.id, code) !== u.email_code_hash) {
+    await pool.query('UPDATE users SET email_code_attempts=email_code_attempts+1 WHERE id=$1', [u.id]);
+    throw new HttpError(400, 'Código incorreto. Confira o e-mail e tente de novo.');
+  }
+  await pool.query('UPDATE users SET email_code_hash=NULL, email_code_expires=NULL WHERE id=$1', [u.id]);
+  res.clearCookie('mfa');
+  if (req.body.remember) res.cookie('trusted', jwt.sign({ uid: u.id, p: 'trust' }, JWT_SECRET, { expiresIn: '30d' }),
+    { httpOnly: true, sameSite: 'lax', secure: IS_PROD, maxAge: 30 * 24 * 3600 * 1000 });
+  setSession(res, u);
+  res.json({ ok: true });
+}));
+app.post('/api/login/code/resend', wrap(async (req, res) => {
+  rateLimit(req);
+  const u = await mfaUser(req);
+  if (u.email_code_sent_at && Date.now() - new Date(u.email_code_sent_at).getTime() < 60000)
+    throw new HttpError(429, 'Aguarde 1 minuto para pedir outro código.');
+  const r = await sendVerifyCode(u, 'login');
+  const out = { ok: true, sent: r.sent };
+  if (process.env.NODE_ENV === 'test') out.devCode = r.code;
+  res.json(out);
 }));
 
 app.post('/api/logout', (req, res) => { res.clearCookie('session'); res.json({ ok: true }); });
@@ -176,7 +228,10 @@ app.post('/api/email/resend', auth, wrap(async (req, res) => {
 // ---------- entrar com Google (OpenID Connect, fluxo pelo servidor) ----------
 const GOOGLE_ID = process.env.GOOGLE_CLIENT_ID || '', GOOGLE_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
 const googleRedirect = req => `${baseUrl(req)}/api/auth/google/callback`;
-app.get('/api/auth/providers', (req, res) => res.json({ google: !!(GOOGLE_ID && GOOGLE_SECRET), email_code: MAIL_ON() }));
+const APPLE = { id: process.env.APPLE_CLIENT_ID || '', team: process.env.APPLE_TEAM_ID || '', kid: process.env.APPLE_KEY_ID || '',
+  key: (process.env.APPLE_PRIVATE_KEY || '').replace(/\\n/g, '\n') };
+const APPLE_ON = () => !!(APPLE.id && APPLE.team && APPLE.kid && APPLE.key);
+app.get('/api/auth/providers', (req, res) => res.json({ google: !!(GOOGLE_ID && GOOGLE_SECRET), apple: APPLE_ON(), email_code: MAIL_ON() }));
 app.get('/api/auth/google', (req, res) => {
   if (!GOOGLE_ID || !GOOGLE_SECRET) return res.redirect('/#/entrar?erro=google_off');
   const state = crypto.randomBytes(16).toString('hex');
@@ -203,27 +258,82 @@ app.get('/api/auth/google/callback', wrap(async (req, res) => {
   const okIss = ['accounts.google.com', 'https://accounts.google.com'].includes(claims.iss);
   if (!okIss || claims.aud !== GOOGLE_ID || !claims.sub || Number(claims.exp) * 1000 < Date.now()) return fail('google_falhou');
   if (!claims.email || !(claims.email_verified === true || claims.email_verified === 'true')) return fail('google_email');
-  const email = String(claims.email).toLowerCase(), name = String(claims.name || email.split('@')[0]).slice(0, 60);
-  let u = (await pool.query('SELECT * FROM users WHERE google_sub=$1 AND is_bot=FALSE', [claims.sub])).rows[0];
+  const u = await oauthUser('google_sub', claims.sub, claims.email, claims.name, claims.picture);
+  setSession(res, u);
+  const back = typeof req.cookies.g_back === 'string' && req.cookies.g_back.startsWith('#/') ? req.cookies.g_back : '#/';
+  res.clearCookie('g_state'); res.clearCookie('g_back');
+  res.redirect('/' + back);
+}));
+
+// Encontra ou cria a conta de quem entrou pelo Google ou pela Apple.
+// O provedor já confirmou o e-mail, então a conta nasce confirmada (como na Kalshi).
+async function oauthUser(col, sub, emailRaw, nameRaw, picture) {
+  if (!['google_sub', 'apple_sub'].includes(col)) throw new Error('coluna inválida');
+  const email = String(emailRaw).toLowerCase(), name = String(nameRaw || email.split('@')[0]).trim().slice(0, 60) || 'Palpiteiro';
+  let u = (await pool.query(`SELECT * FROM users WHERE ${col}=$1 AND is_bot=FALSE`, [sub])).rows[0];
   if (!u) {
     u = (await pool.query('SELECT * FROM users WHERE email=$1 AND is_bot=FALSE', [email])).rows[0];
     if (u) {
-      // Conta que já existia com esse e-mail: liga ao Google e marca o e-mail como confirmado (o Google já confirmou)
-      await pool.query('UPDATE users SET google_sub=$2, email_verified=TRUE, avatar_url=COALESCE(avatar_url,$3) WHERE id=$1', [u.id, claims.sub, claims.picture || null]);
+      // Conta que já existia com esse e-mail: liga ao provedor e marca o e-mail como confirmado
+      u = (await pool.query(`UPDATE users SET ${col}=$2, email_verified=TRUE, avatar_url=COALESCE(avatar_url,$3) WHERE id=$1 RETURNING *`,
+        [u.id, sub, picture || null])).rows[0];
     } else {
       u = (await pool.query(
-        `INSERT INTO users (name, email, password_hash, balance, is_admin, email_verified, google_sub, avatar_url)
+        `INSERT INTO users (name, email, password_hash, balance, is_admin, email_verified, ${col}, avatar_url)
          VALUES ($1,$2,$3,$4,$5,TRUE,$6,$7) RETURNING *`,
-        [name, email, 'google:' + crypto.randomBytes(16).toString('hex'), START_BALANCE, ADMIN_EMAILS.includes(email), claims.sub, claims.picture || null])).rows[0];
+        [name, email, 'oauth:' + crypto.randomBytes(16).toString('hex'), START_BALANCE, ADMIN_EMAILS.includes(email), sub, picture || null])).rows[0];
       await pool.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)',
         [u.id, 'Bem-vindo ao Palpita! Você recebeu 1.000 Fichas para começar.', '#/']);
     }
   }
   if (ADMIN_EMAILS.includes(email) && !u.is_admin) await pool.query('UPDATE users SET is_admin=TRUE WHERE id=$1', [u.id]);
+  return u;
+}
+
+// ---------- entrar com Apple (Sign in with Apple, fluxo web pelo servidor) ----------
+// Precisa de conta paga no Apple Developer: Services ID (APPLE_CLIENT_ID), Team ID, Key ID e a chave .p8.
+const appleRedirect = req => `${baseUrl(req)}/api/auth/apple/callback`;
+function appleClientSecret() {
+  return jwt.sign({}, APPLE.key, { algorithm: 'ES256', keyid: APPLE.kid, issuer: APPLE.team, subject: APPLE.id,
+    audience: 'https://appleid.apple.com', expiresIn: '5m' });
+}
+app.get('/api/auth/apple', (req, res) => {
+  if (!APPLE_ON()) return res.redirect('/#/entrar?erro=apple_off');
+  const state = crypto.randomBytes(16).toString('hex'), nonce = crypto.randomBytes(16).toString('hex');
+  // A Apple devolve com um POST vindo do site dela: o cookie precisa ser SameSite=None (só funciona em HTTPS).
+  const opt = { httpOnly: true, sameSite: IS_PROD ? 'none' : 'lax', secure: IS_PROD, maxAge: 10 * 60 * 1000 };
+  res.cookie('a_state', `${state}.${nonce}`, opt);
+  const back = typeof req.query.voltar === 'string' && req.query.voltar.startsWith('#/') ? req.query.voltar.slice(0, 200) : '#/';
+  res.cookie('a_back', back, opt);
+  const q = new URLSearchParams({ client_id: APPLE.id, redirect_uri: appleRedirect(req), response_type: 'code',
+    response_mode: 'form_post', scope: 'name email', state, nonce });
+  res.redirect('https://appleid.apple.com/auth/authorize?' + q);
+});
+app.post('/api/auth/apple/callback', express.urlencoded({ extended: false, limit: '20kb' }), wrap(async (req, res) => {
+  const fail = why => { res.clearCookie('a_state'); return res.redirect(303, '/#/entrar?erro=' + why); };
+  if (!APPLE_ON()) return fail('apple_off');
+  if (req.body.error) return fail(req.body.error === 'user_cancelled_authorize' ? 'apple_cancelado' : 'apple_falhou');
+  const [state, nonce] = String(req.cookies.a_state || '').split('.');
+  if (!state || req.body.state !== state) return fail('apple_estado');
+  const tr = await fetch('https://appleid.apple.com/auth/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: APPLE.id, client_secret: appleClientSecret(), code: String(req.body.code || ''),
+      grant_type: 'authorization_code', redirect_uri: appleRedirect(req) }),
+  });
+  if (!tr.ok) { console.error('Apple token:', tr.status, await tr.text().catch(() => '')); return fail('apple_falhou'); }
+  // id_token recebido direto da Apple por HTTPS com o nosso segredo: confiável. Conferimos emissor, destinatário, validade e nonce.
+  const c = jwt.decode((await tr.json()).id_token) || {};
+  if (c.iss !== 'https://appleid.apple.com' || c.aud !== APPLE.id || !c.sub || Number(c.exp) * 1000 < Date.now() || (c.nonce && c.nonce !== nonce))
+    return fail('apple_falhou');
+  if (!c.email) return fail('apple_email');
+  // A Apple só manda o nome na primeira vez, num campo "user"
+  let name = '';
+  try { const n = JSON.parse(req.body.user || '{}').name || {}; name = [n.firstName, n.lastName].filter(Boolean).join(' '); } catch { name = ''; }
+  const u = await oauthUser('apple_sub', c.sub, c.email, name, null);
   setSession(res, u);
-  const back = typeof req.cookies.g_back === 'string' && req.cookies.g_back.startsWith('#/') ? req.cookies.g_back : '#/';
-  res.clearCookie('g_state'); res.clearCookie('g_back');
-  res.redirect('/' + back);
+  const back = typeof req.cookies.a_back === 'string' && req.cookies.a_back.startsWith('#/') ? req.cookies.a_back : '#/';
+  res.clearCookie('a_state'); res.clearCookie('a_back');
+  res.redirect(303, '/' + back);
 }));
 
 app.get('/api/me', wrap(async (req, res) => {
@@ -234,7 +344,7 @@ app.get('/api/me', wrap(async (req, res) => {
   const r = await pool.query(`SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND status='open'`, [u.id]);
   const bonus = (await pool.query(`SELECT (last_bonus_on IS NULL OR last_bonus_on < (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) AS ok FROM users WHERE id=$1`, [u.id])).rows[0].ok;
   res.json({ user: { id: u.id, name: u.name, email: u.email, balance: u.balance, reserved: r.rows[0].r, is_admin: u.is_admin, unread: n.rows[0].n, bonus_available: bonus,
-    email_verified: u.email_verified, google: !!u.google_sub, avatar_url: u.avatar_url, has_password: !u.password_hash.startsWith('google:') }, exchange });
+    email_verified: u.email_verified, google: !!u.google_sub, apple: !!u.apple_sub, avatar_url: u.avatar_url, has_password: !NO_PASSWORD(u.password_hash) }, exchange });
 }));
 
 // ---------- bônus diário ----------
@@ -269,7 +379,7 @@ async function sendMail(to, subject, html) {
   if (!MAIL_ON()) return false;
   const r = await fetch('https://api.resend.com/emails', {
     method: 'POST',
-    headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'User-Agent': 'palpita/3.8' },
+    headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'User-Agent': 'palpita/3.9' },
     body: JSON.stringify({ from: process.env.MAIL_FROM, to: [to], subject, html }),
   });
   if (!r.ok) console.error('Resend:', r.status, await r.text().catch(() => ''));
@@ -277,13 +387,14 @@ async function sendMail(to, subject, html) {
 }
 const codeHash = (userId, code) => hashKey(`${userId}:${code}:${JWT_SECRET}`);
 // Gera e envia o código de confirmação (6 dígitos, vale 15 minutos, no máximo 5 tentativas)
-async function sendVerifyCode(user) {
+async function sendVerifyCode(user, purpose = 'verify') {
   const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
   await pool.query(`UPDATE users SET email_code_hash=$2, email_code_expires=NOW() + INTERVAL '15 minutes', email_code_attempts=0,
     email_code_sent_at=NOW() WHERE id=$1`, [user.id, codeHash(user.id, code)]);
-  const sent = await sendMail(user.email, `Palpita — seu código: ${code}`,
-    `<p>Olá, ${String(user.name).replace(/[<>&]/g, '')}!</p><p>Seu código de confirmação do Palpita é:</p>
-     <p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>Ele vale por 15 minutos. Se não foi você, ignore este e-mail.</p>`)
+  const login = purpose === 'login';
+  const sent = await sendMail(user.email, login ? `Palpita — código de acesso: ${code}` : `Palpita — seu código: ${code}`,
+    `<p>Olá, ${String(user.name).replace(/[<>&]/g, '')}!</p><p>${login ? 'Alguém (esperamos que você) digitou sua senha no Palpita. Para entrar, use o código' : 'Seu código de confirmação do Palpita é'}:</p>
+     <p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>Ele vale por 15 minutos. ${login ? 'Se não foi você, troque sua senha agora em "Esqueci minha senha".' : 'Se não foi você, ignore este e-mail.'}</p>`)
     .catch(e => { console.error('E-mail:', e.message); return false; });
   return { sent, code };
 }
@@ -1236,7 +1347,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v3.8 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v3.9 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

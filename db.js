@@ -10,7 +10,7 @@ if (!connectionString) { console.error('DATABASE_URL não definida.'); process.e
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -318,6 +318,12 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS email_code_sent_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
 `;
 
+// v3.9: entrar com Apple (como na Kalshi)
+const SCHEMA_V11 = `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS apple_sub TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_apple_sub ON users(apple_sub) WHERE apple_sub IS NOT NULL;
+`;
+
 // v9: pedidos de cotação (RFQ) abertos a vários formadores, como na Kalshi.
 const SCHEMA_V9 = `
 CREATE TABLE IF NOT EXISTS rfqs (
@@ -393,6 +399,7 @@ async function init() {
   await pool.query(SCHEMA_V8);
   await pool.query(SCHEMA_V9);
   await pool.query(SCHEMA_V10);
+  await pool.query(SCHEMA_V11);
   if (current >= 2 && current < 3) {
     console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
     await createEvent(SCALAR_EXAMPLE);
