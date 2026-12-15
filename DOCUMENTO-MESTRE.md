@@ -21,6 +21,7 @@
 ### Aviso legal / regulatório
 - Operar mercados de previsão **com dinheiro real** é atividade regulada (nos EUA, a Kalshi é autorizada pela CFTC). No Brasil, isso exigiria análise jurídica e autorização dos órgãos competentes **antes** de qualquer mudança nesse sentido.
 - O Palpita **não usa o nome, o logo nem o visual da Kalshi**. É uma marca própria.
+- **Situação no Brasil (pesquisada em 15/12/2026):** desde abril de 2026, uma resolução do Conselho Monetário Nacional proíbe mercados de previsão com dinheiro sobre esportes, eleições e outros eventos não econômicos. Só ficaram permitidos contratos ligados a indicadores econômicos e financeiros (índices de preços, juros, câmbio). O governo bloqueou 27 plataformas, entre elas a Kalshi e a Polymarket. **Conclusão:** o Palpita deve continuar só com Fichas virtuais, que não podem ser compradas nem trocadas por dinheiro ou prêmios. Qualquer mudança nisso exige um advogado antes.
 
 ---
 
