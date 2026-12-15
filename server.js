@@ -13,6 +13,8 @@ const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-troque-em-producao';
 const ADMIN_EMAILS = (process.env.ADMIN_EMAIL || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
 const IS_PROD = process.env.NODE_ENV === 'production';
 const BOT_ENABLED = process.env.BOT_ENABLED !== 'false';
+const DAILY_BONUS = 5000; // 50 Fichas por dia
+const APP_URL = (process.env.APP_URL || '').replace(/\/$/, '');
 const CATEGORIES = ['Esportes', 'Política', 'Economia', 'Entretenimento', 'Música', 'Clima'];
 
 const app = express();
@@ -133,7 +135,71 @@ app.get('/api/me', wrap(async (req, res) => {
   if (!u) return res.json({ user: null });
   const n = await pool.query('SELECT COUNT(*)::int AS n FROM notifications WHERE user_id=$1 AND read=FALSE', [u.id]);
   const r = await pool.query(`SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND status='open'`, [u.id]);
-  res.json({ user: { id: u.id, name: u.name, email: u.email, balance: u.balance, reserved: r.rows[0].r, is_admin: u.is_admin, unread: n.rows[0].n } });
+  const bonus = (await pool.query(`SELECT (last_bonus_on IS NULL OR last_bonus_on < (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) AS ok FROM users WHERE id=$1`, [u.id])).rows[0].ok;
+  res.json({ user: { id: u.id, name: u.name, email: u.email, balance: u.balance, reserved: r.rows[0].r, is_admin: u.is_admin, unread: n.rows[0].n, bonus_available: bonus } });
+}));
+
+// ---------- bônus diário ----------
+app.post('/api/bonus', auth, wrap(async (req, res) => {
+  const r = await pool.query(
+    `UPDATE users SET balance=balance+$2, bonus_total=bonus_total+$2, last_bonus_on=(NOW() AT TIME ZONE 'America/Sao_Paulo')::date
+     WHERE id=$1 AND (last_bonus_on IS NULL OR last_bonus_on < (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) RETURNING balance`,
+    [req.user.id, DAILY_BONUS]);
+  if (!r.rowCount) throw new HttpError(400, 'Você já pegou o bônus de hoje. Volte amanhã!');
+  res.json({ ok: true, amount: DAILY_BONUS, balance: r.rows[0].balance });
+}));
+
+// ---------- favoritos ----------
+app.post('/api/watchlist/:eventId', auth, wrap(async (req, res) => {
+  await pool.query('INSERT INTO watchlist (user_id, event_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [req.user.id, int(req.params.eventId)]);
+  res.json({ ok: true });
+}));
+app.delete('/api/watchlist/:eventId', auth, wrap(async (req, res) => {
+  await pool.query('DELETE FROM watchlist WHERE user_id=$1 AND event_id=$2', [req.user.id, int(req.params.eventId)]);
+  res.json({ ok: true });
+}));
+
+// ---------- recuperação de senha ----------
+function baseUrl(req) { return APP_URL || `${req.protocol}://${req.get('host')}`; }
+async function createResetLink(req, userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  await pool.query(`INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES ($1,$2, NOW() + INTERVAL '1 hour')`, [hashKey(token), userId]);
+  return `${baseUrl(req)}/#/redefinir?token=${token}`;
+}
+async function sendResetEmail(to, link) {
+  // Envio opcional pelo Resend (https://resend.com). Sem RESEND_API_KEY, o admin gera o link no painel.
+  if (!process.env.RESEND_API_KEY || !process.env.MAIL_FROM) return false;
+  const r = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'User-Agent': 'palpita/2.1' },
+    body: JSON.stringify({ from: process.env.MAIL_FROM, to: [to], subject: 'Palpita — redefinir sua senha',
+      html: `<p>Para criar uma nova senha no Palpita, clique no link abaixo (vale por 1 hora):</p><p><a href="${link}">${link}</a></p><p>Se você não pediu, ignore este e-mail.</p>` }),
+  });
+  if (!r.ok) console.error('Resend:', r.status, await r.text().catch(() => ''));
+  return r.ok;
+}
+app.post('/api/password/forgot', wrap(async (req, res) => {
+  rateLimit(req);
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const u = (await pool.query('SELECT id FROM users WHERE email=$1 AND is_bot=FALSE', [email])).rows[0];
+  if (u) { const link = await createResetLink(req, u.id); await sendResetEmail(email, link).catch(e => console.error('E-mail:', e.message)); }
+  // Resposta sempre igual, para não revelar quais e-mails existem
+  res.json({ ok: true, email_enabled: !!(process.env.RESEND_API_KEY && process.env.MAIL_FROM) });
+}));
+app.post('/api/password/reset', wrap(async (req, res) => {
+  rateLimit(req);
+  const token = String(req.body.token || ''), password = String(req.body.password || '');
+  if (password.length < 6) throw new HttpError(400, 'A senha precisa ter pelo menos 6 caracteres.');
+  const hash = await bcrypt.hash(password, 10);
+  const r = await tx(async client => {
+    const t = (await client.query(`SELECT * FROM password_resets WHERE token_hash=$1 AND used=FALSE AND expires_at > NOW() FOR UPDATE`, [hashKey(token)])).rows[0];
+    if (!t) throw new HttpError(400, 'Link inválido ou expirado. Peça um novo.');
+    await client.query('UPDATE password_resets SET used=TRUE WHERE token_hash=$1', [t.token_hash]);
+    await client.query('UPDATE users SET password_hash=$2 WHERE id=$1', [t.user_id, hash]);
+    return t.user_id;
+  });
+  setSession(res, { id: r });
+  res.json({ ok: true });
 }));
 
 // ---------- chaves de API ----------
@@ -164,7 +230,7 @@ function marketStatus(m) {
   return m.status;
 }
 function chance(m, bid, ask) {
-  if (m.status === 'settled') return m.outcome === 'YES' ? 100 : 0;
+  if (m.status === 'settled') return m.yes_payout ?? (m.outcome === 'YES' ? 100 : 0);
   if (bid != null && ask != null && ask - bid <= 10) return Math.round((bid + ask) / 2);
   return m.last_price ?? m.initial_price;
 }
@@ -185,6 +251,8 @@ function marketView(m, book) {
     chance: chance(m, bid, ask), last_price: m.last_price, bid, ask, volume: m.volume,
     taker_fee_rate: m.taker_fee_rate, maker_fee_rate: m.maker_fee_rate, position_limit: m.position_limit,
     recurrence: m.recurrence, settled_at: m.settled_at,
+    kind: m.kind || 'binary', floor_value: m.floor_value, cap_value: m.cap_value, unit: m.unit || '',
+    settle_value: m.settle_value, yes_payout: m.yes_payout,
   };
 }
 
@@ -192,6 +260,8 @@ app.get('/api/categories', (req, res) => res.json(CATEGORIES));
 
 app.get('/api/events', wrap(async (req, res) => {
   const events = (await pool.query('SELECT * FROM events ORDER BY id')).rows;
+  const viewer = await currentUser(req);
+  const watched = new Set(viewer ? (await pool.query('SELECT event_id FROM watchlist WHERE user_id=$1', [viewer.id])).rows.map(r => r.event_id) : []);
   const markets = (await pool.query('SELECT * FROM markets ORDER BY event_id, sort, id')).rows;
   const books = await booksFor(markets.map(m => m.id));
   const out = events.map(e => {
@@ -200,6 +270,7 @@ app.get('/api/events', wrap(async (req, res) => {
     const open = ms.some(m => m.status === 'open');
     const close_at = ms.reduce((a, m) => (!a || m.close_at < a ? m.close_at : a), null);
     return { id: e.id, title: e.title, category: e.category, mutually_exclusive: e.mutually_exclusive, volume, open, close_at,
+      watched: watched.has(e.id), description: e.description,
       markets: ms.sort((a, b) => e.mutually_exclusive ? b.chance - a.chance : 0) };
   }).filter(e => e.markets.length);
   out.sort((a, b) => (b.open - a.open) || (b.volume - a.volume) || (a.id - b.id));
@@ -243,8 +314,9 @@ app.get('/api/markets/:id', wrap(async (req, res) => {
     position = (await pool.query('SELECT yes_qty, no_qty, yes_cost, no_cost, realized, fees_paid FROM positions WHERE user_id=$1 AND market_id=$2', [user.id, m.id])).rows[0] || null;
     orders = (await pool.query(`SELECT id, side, price, qty, remaining, type, created_at FROM orders WHERE user_id=$1 AND market_id=$2 AND status='open' ORDER BY id DESC`, [user.id, m.id])).rows;
   }
+  const watched = user ? (await pool.query('SELECT 1 FROM watchlist WHERE user_id=$1 AND event_id=$2', [user.id, e.id])).rowCount > 0 : false;
   res.json({ event: e, market: marketView(m, book), book, history: history.map(h => ({ t: h.created_at, p: h.price })),
-    trades, siblings, position, orders });
+    trades, siblings, position, orders, watched });
 }));
 
 app.get('/api/markets/:id/book', wrap(async (req, res) => res.json(await engine.orderBook(pool, int(req.params.id)))));
@@ -343,14 +415,15 @@ app.get('/api/portfolio', auth, wrap(async (req, res) => {
   const fees = (await pool.query('SELECT COALESCE(SUM(fees_paid),0)::bigint AS f FROM positions WHERE user_id=$1', [req.user.id])).rows[0].f;
   const invested = positions.reduce((s, p) => s + p.value, 0);
   const total = req.user.balance + reserved + invested;
-  res.json({ balance: req.user.balance, reserved, invested, total, pnl: total - START_BALANCE, fees, positions, trades, settlements });
+  const bonusTotal = (await pool.query('SELECT bonus_total FROM users WHERE id=$1', [req.user.id])).rows[0].bonus_total;
+  res.json({ balance: req.user.balance, reserved, invested, total, bonus: bonusTotal, pnl: total - START_BALANCE - bonusTotal, fees, positions, trades, settlements });
 }));
 
 app.get('/api/leaderboard', wrap(async (req, res) => {
-  const users = (await pool.query('SELECT id, name, balance FROM users WHERE is_bot=FALSE')).rows;
+  const users = (await pool.query('SELECT id, name, balance, bonus_total FROM users WHERE is_bot=FALSE')).rows;
   const reserved = (await pool.query(`SELECT user_id, SUM(reserved)::bigint AS r FROM orders WHERE status='open' GROUP BY user_id`)).rows;
   const pos = (await pool.query(
-    `SELECT p.user_id, p.yes_qty, p.no_qty, m.id, m.status, m.close_at, m.last_price, m.initial_price, m.outcome
+    `SELECT p.user_id, p.yes_qty, p.no_qty, m.id, m.status, m.close_at, m.last_price, m.initial_price, m.outcome, m.yes_payout
      FROM positions p JOIN markets m ON m.id=p.market_id WHERE p.yes_qty>0 OR p.no_qty>0`)).rows;
   const books = await booksFor([...new Set(pos.map(p => p.id))]);
   const val = {};
@@ -359,8 +432,8 @@ app.get('/api/leaderboard', wrap(async (req, res) => {
     val[p.user_id] = (val[p.user_id] || 0) + p.yes_qty * c + p.no_qty * (100 - c);
   }
   const resv = Object.fromEntries(reserved.map(r => [r.user_id, r.r]));
-  const list = users.map(u => ({ name: u.name, total: u.balance + (resv[u.id] || 0) + (val[u.id] || 0) }))
-    .map(u => ({ ...u, pnl: u.total - START_BALANCE })).sort((a, b) => b.pnl - a.pnl).slice(0, 100);
+  const list = users.map(u => ({ name: u.name, bonus: u.bonus_total, total: u.balance + (resv[u.id] || 0) + (val[u.id] || 0) }))
+    .map(u => ({ name: u.name, total: u.total, pnl: u.total - START_BALANCE - u.bonus })).sort((a, b) => b.pnl - a.pnl).slice(0, 100);
   res.json(list);
 }));
 
@@ -380,12 +453,18 @@ app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
   const category = CATEGORIES.includes(b.category) ? b.category : null;
   const closeAt = new Date(b.close_at);
   const outcomes = Array.isArray(b.outcomes) ? b.outcomes.filter(o => String(o.title || '').trim()) : [];
-  const exclusive = !!b.mutually_exclusive && outcomes.length > 1;
+  const exclusive = !!b.mutually_exclusive && outcomes.length > 1 && b.kind !== 'scalar';
   if (title.length < 8) throw new HttpError(400, 'Escreva a pergunta/título do evento.');
   if (!category) throw new HttpError(400, 'Escolha uma categoria.');
   if (isNaN(closeAt) || closeAt <= new Date()) throw new HttpError(400, 'O encerramento precisa ser no futuro.');
   if (outcomes.length > 30) throw new HttpError(400, 'Máximo de 30 resultados por evento.');
-  const list = outcomes.length ? outcomes : [{ title, price: b.initial_price }];
+  const kind = b.kind === 'scalar' ? 'scalar' : 'binary';
+  let floor = null, cap = null;
+  if (kind === 'scalar') {
+    floor = Number(b.floor_value); cap = Number(b.cap_value);
+    if (!Number.isFinite(floor) || !Number.isFinite(cap) || cap <= floor) throw new HttpError(400, 'No mercado escalar, o teto precisa ser maior que o piso.');
+  }
+  const list = kind === 'scalar' ? [{ title, price: b.initial_price }] : (outcomes.length ? outcomes : [{ title, price: b.initial_price }]);
   const taker = Math.min(0.2, Math.max(0, Number(b.taker_fee_rate ?? 0.07)));
   const maker = Math.min(0.2, Math.max(0, Number(b.maker_fee_rate ?? 0)));
   const limit = Math.min(10000000, Math.max(1, int(b.position_limit) || 25000));
@@ -397,11 +476,14 @@ app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
     for (const o of list) {
       const p = Math.min(97, Math.max(3, int(o.price) || 50));
       const mTitle = String(o.title).trim().slice(0, 200);
-      const rules = String(b.rules || '').trim() || (outcomes.length ? `Resolve como SIM se o resultado for "${mTitle}".` : 'Resolve como SIM se o evento acontecer.');
+      const unit = String(b.unit || '').slice(0, 20);
+      const rules = String(b.rules || '').trim() || (kind === 'scalar'
+        ? `Cada contrato de SIM paga (valor − ${floor}) ÷ (${cap} − ${floor}) × 100¢, limitado entre 0¢ e 100¢; cada NÃO paga o restante.`
+        : outcomes.length ? `Resolve como SIM se o resultado for "${mTitle}".` : 'Resolve como SIM se o evento acontecer.');
       const m = await client.query(
-        `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort)
-         VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11) RETURNING id`,
-        [ev.rows[0].id, mTitle, rules.slice(0, 3000), String(b.source || '').slice(0, 300), closeAt, p, taker, maker, limit, recurrence, sort++]);
+        `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, floor_value, cap_value, unit)
+         VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
+        [ev.rows[0].id, mTitle, rules.slice(0, 3000), String(b.source || '').slice(0, 300), closeAt, p, taker, maker, limit, recurrence, sort++, kind, floor, cap, unit]);
       await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [m.rows[0].id, p]);
     }
     return ev.rows[0].id;
@@ -434,9 +516,22 @@ app.post('/api/admin/markets/:id/review', auth, adminOnly, wrap(async (req, res)
 app.post('/api/admin/markets/:id/settle', auth, adminOnly, wrap(async (req, res) => {
   const id = int(req.params.id);
   const outcome = req.body.outcome === 'YES' ? 'YES' : req.body.outcome === 'NO' ? 'NO' : null;
-  if (!outcome) throw new HttpError(400, 'Escolha SIM ou NÃO.');
-  const r = await tx(client => engine.settleMarket(client, id, outcome));
+  const value = req.body.value !== undefined && req.body.value !== '' ? Number(req.body.value) : null;
+  if (!outcome && value === null) throw new HttpError(400, 'Escolha SIM ou NÃO (ou informe o valor apurado, se for escalar).');
+  const r = await tx(client => engine.settleMarket(client, id, outcome, true, value));
   broadcast({ type: 'events' }); res.json({ ok: true, ...r });
+}));
+app.get('/api/admin/users', auth, adminOnly, wrap(async (req, res) => {
+  const q = '%' + String(req.query.q || '').trim().toLowerCase() + '%';
+  const { rows } = await pool.query(
+    `SELECT id, name, email, balance, is_admin, created_at FROM users WHERE is_bot=FALSE AND (LOWER(name) LIKE $1 OR email LIKE $1)
+     ORDER BY id DESC LIMIT 100`, [q]);
+  res.json(rows);
+}));
+app.post('/api/admin/users/:id/reset-link', auth, adminOnly, wrap(async (req, res) => {
+  const u = (await pool.query('SELECT id FROM users WHERE id=$1 AND is_bot=FALSE', [int(req.params.id)])).rows[0];
+  if (!u) throw new HttpError(404, 'Usuário não encontrado.');
+  res.json({ link: await createResetLink(req, u.id) });
 }));
 app.get('/api/admin/stats', auth, adminOnly, wrap(async (req, res) => {
   const q = async s => (await pool.query(s)).rows[0];
@@ -480,9 +575,9 @@ async function scheduler() {
           const siblings = (await client.query('SELECT * FROM markets WHERE event_id=$1 ORDER BY sort', [ev.id])).rows;
           for (const s of siblings) {
             const nm = await client.query(
-              `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort)
-               VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11) RETURNING id`,
-              [ne.rows[0].id, s.title, s.rules, s.source, next, s.initial_price, s.taker_fee_rate, s.maker_fee_rate, s.position_limit, s.recurrence, s.sort]);
+              `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, floor_value, cap_value, unit)
+               VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
+              [ne.rows[0].id, s.title, s.rules, s.source, next, s.initial_price, s.taker_fee_rate, s.maker_fee_rate, s.position_limit, s.recurrence, s.sort, s.kind, s.floor_value, s.cap_value, s.unit]);
             await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [nm.rows[0].id, s.initial_price]);
           }
         });
@@ -493,7 +588,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v2 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v2.1 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

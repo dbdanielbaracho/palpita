@@ -6,6 +6,11 @@
   <title>Palpita — Mercados de previsão</title>
   <meta name="description" content="Negocie previsões sobre esportes, economia, música e mais com Fichas virtuais. Livro de ofertas, ordens limitadas e regras no padrão das bolsas de previsão.">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2310b981'/><text x='16' y='23' font-size='20' font-family='Arial' font-weight='bold' text-anchor='middle' fill='white'>P</text></svg>">
+  <meta name="theme-color" content="#10b981">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Palpita">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/styles.css">
@@ -25,6 +30,7 @@
       </nav>
       <div class="top-actions">
         <button class="icon-btn" id="themeBtn" title="Alternar tema" aria-label="Alternar tema">◐</button>
+        <button class="icon-btn auth-only" id="bonusBtn" title="Pegar bônus diário (+50 Fichas)" aria-label="Bônus diário" hidden>🎁</button>
         <a href="#/notificacoes" class="icon-btn bell auth-only" title="Notificações" aria-label="Notificações">🔔<span id="bellCount" hidden></span></a>
         <span class="balance auth-only" id="balance"></span>
         <a href="#/entrar" class="btn btn-primary guest-only">Entrar</a>

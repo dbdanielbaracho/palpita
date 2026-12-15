@@ -258,17 +258,38 @@ async function closeMarket(client, marketId) {
   return true;
 }
 
-// Liquidação: paga 100¢ por contrato vencedor. Em eventos exclusivos, SIM em um resultado liquida os outros como NÃO.
-async function settleMarket(client, marketId, outcome, cascade = true) {
+// Pagamento do SIM num contrato escalar (igual à Kalshi): proporcional ao valor apurado entre piso e teto.
+function scalarYesPayout(m, value) {
+  const span = m.cap_value - m.floor_value;
+  if (!(span > 0)) throw new TradeError('Mercado escalar sem piso/teto válidos.');
+  return Math.round(Math.min(1, Math.max(0, (value - m.floor_value) / span)) * 100);
+}
+
+/**
+ * Liquidação. Binário: outcome YES/NO → o vencedor recebe 100¢ por contrato.
+ * Escalar: value → cada SIM recebe yesPay¢ e cada NÃO recebe (100 − yesPay)¢.
+ * Em eventos exclusivos, SIM em um resultado liquida os demais como NÃO.
+ */
+async function settleMarket(client, marketId, outcome, cascade = true, value = null) {
   await lock(client);
-  if (outcome !== 'YES' && outcome !== 'NO') throw new TradeError('Resultado deve ser SIM ou NÃO.');
   const m = await getMarket(client, marketId);
   if (m.status === 'settled') throw new TradeError('Mercado já liquidado.');
+  let yesPay;
+  if (m.kind === 'scalar') {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) throw new TradeError('Informe o valor apurado.');
+    value = Number(value);
+    yesPay = scalarYesPayout(m, value);
+    outcome = yesPay >= 50 ? 'YES' : 'NO';
+  } else {
+    if (outcome !== 'YES' && outcome !== 'NO') throw new TradeError('Resultado deve ser SIM ou NÃO.');
+    yesPay = outcome === 'YES' ? 100 : 0; value = null;
+  }
   await cancelAllOrders(client, marketId);
   const { rows } = await client.query('SELECT * FROM positions WHERE market_id=$1 AND (yes_qty>0 OR no_qty>0)', [marketId]);
   let paid = 0, winners = 0;
+  const desc = m.kind === 'scalar' ? `com valor ${value}${m.unit} (Sim paga ${yesPay}¢, Não paga ${100 - yesPay}¢)` : `como ${outcome === 'YES' ? 'SIM' : 'NÃO'}`;
   for (const p of rows) {
-    const payout = 100 * (outcome === 'YES' ? p.yes_qty : p.no_qty);
+    const payout = p.yes_qty * yesPay + p.no_qty * (100 - yesPay);
     if (payout > 0) { await moveBalance(client, p.user_id, payout); winners++; paid += payout; }
     const realized = p.realized + payout - p.yes_cost - p.no_cost;
     await client.query(
@@ -276,22 +297,21 @@ async function settleMarket(client, marketId, outcome, cascade = true) {
       [p.user_id, marketId, realized]);
     await client.query(`INSERT INTO settlements (user_id, market_id, outcome, yes_qty, no_qty, payout) VALUES ($1,$2,$3,$4,$5,$6)`,
       [p.user_id, marketId, outcome, p.yes_qty, p.no_qty, payout]);
-    await notify(client, p.user_id,
-      `"${m.title}" foi liquidado como ${outcome === 'YES' ? 'SIM' : 'NÃO'}. Você recebeu ${(payout / 100).toFixed(2)} Fichas.`, `#/mercado/${marketId}`);
+    await notify(client, p.user_id, `"${m.title}" foi liquidado ${desc}. Você recebeu ${(payout / 100).toFixed(2)} Fichas.`, `#/mercado/${marketId}`);
   }
-  await client.query(`UPDATE markets SET status='settled', outcome=$2, under_review=FALSE, settled_at=NOW(), last_price=$3 WHERE id=$1`,
-    [marketId, outcome, outcome === 'YES' ? 100 : 0]);
-  await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [marketId, outcome === 'YES' ? 100 : 0]);
+  await client.query(`UPDATE markets SET status='settled', outcome=$2, under_review=FALSE, settled_at=NOW(), last_price=$3,
+    yes_payout=$3, settle_value=$4 WHERE id=$1`, [marketId, outcome, yesPay, value]);
+  await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [marketId, yesPay]);
 
   let cascaded = 0;
-  if (cascade && outcome === 'YES') {
+  if (cascade && m.kind !== 'scalar' && outcome === 'YES') {
     const ev = (await client.query('SELECT e.* FROM events e WHERE e.id=$1', [m.event_id])).rows[0];
     if (ev.mutually_exclusive) {
       const others = (await client.query(`SELECT id FROM markets WHERE event_id=$1 AND id<>$2 AND status<>'settled'`, [m.event_id, marketId])).rows;
       for (const o of others) { await settleMarket(client, o.id, 'NO', false); cascaded++; }
     }
   }
-  return { winners, paid, cascaded };
+  return { winners, paid, cascaded, yesPay };
 }
 
 // Livro agregado por preço
@@ -325,4 +345,4 @@ async function quote(db, { userId, marketId, side, price, qty, type }) {
     total: cost + fees + resting * price, payoutIfWin: (filled + resting) * 100 };
 }
 
-module.exports = { placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };
+module.exports = { scalarYesPayout, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };

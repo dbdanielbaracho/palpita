@@ -11,7 +11,7 @@
 |---|---|
 | **Nome** | Palpita (nome provisório) |
 | **O que é** | Plataforma de mercados de previsão que reproduz a **lógica de negócio da Kalshi** (livro de ofertas, ordens, taxas, eventos, liquidação), com marca e visual próprios |
-| **Versão atual** | **2.0** — livro de ofertas no modelo da Kalshi |
+| **Versão atual** | **2.1** — livro de ofertas no modelo da Kalshi + contratos escalares, bônus diário, recuperação de senha, favoritos, busca, app instalável |
 | **Moeda** | Somente **Fichas virtuais**: não podem ser compradas nem trocadas por dinheiro ou prêmios |
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (privado) |
@@ -75,6 +75,13 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
   - Vários mercados = vários resultados (ex.: "Quem será campeão?") ou faixas (ex.: "Dólar entre R$ 5,50 e R$ 5,99").
 - **Evento exclusivo:** quando um resultado é liquidado como Sim, todos os outros são liquidados automaticamente como Não.
 
+### 2.7.1 Contratos escalares (pagamento parcial, como na Kalshi)
+- O mercado tem um **piso** e um **teto** (ex.: Selic de 8% a 16%).
+- Na liquidação, o admin informa o **valor apurado**. Cada contrato de **Sim** recebe `(valor − piso) ÷ (teto − piso) × 100¢`, arredondado e limitado entre 0¢ e 100¢. Cada **Não** recebe o restante (100¢ − Sim).
+- Ex.: Selic final de 11% → Sim recebe 38¢ (37,5% arredondado) e Não recebe 62¢.
+- O preço do Sim indica o **valor esperado** pelo mercado: piso + preço × (teto − piso). É isso que aparece na tela e no gráfico.
+- A negociação é igual à dos outros mercados (livro, ordens, taxas, limites).
+
 ### 2.8 Limites, ciclo de vida e resolução
 - **Limite de posição** por usuário e por mercado (padrão: **25.000 contratos**, configurável). Conta posição + ordens abertas.
 - **Estados do mercado:** `aberto` → `encerrado` → `liquidado`. Também pode estar **pausado** (negociação suspensa, ordens canceladas) ou **em revisão** (resultado sendo verificado).
@@ -89,6 +96,10 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 - As ofertas são renovadas 3 segundos depois de cada negócio e a cada 90 segundos.
 - O robô não aparece no ranking, não faz login e não tem limite de posição.
 - Para desligar: variável `BOT_ENABLED=false` no Railway.
+
+### 2.9.1 Bônus diário
+- **50 Fichas por dia** por usuário (dia contado no horário de Brasília), no botão 🎁 do topo.
+- O bônus **não conta como lucro**: carteira e ranking descontam o total de bônus recebido.
 
 ### 2.10 O que NÃO foi copiado (e por quê)
 | Item da Kalshi | Motivo |
@@ -120,6 +131,13 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 11. **Painel do administrador:** estatísticas; criar evento (resultados/faixas, exclusividade, taxas taker/maker, limite de posição, recorrência, fonte, regras); encerrar, pausar/retomar, marcar em revisão e liquidar Sim/Não.
 12. **API para desenvolvedores** com chaves (`Authorization: Bearer plp_...`), até 5 por usuário, guardadas só como hash.
 13. Tema claro/escuro e layout para celular.
+14. **Busca** de mercados na página inicial (ignora acentos) e **favoritos** (☆), com filtro "★ Favoritos".
+15. **Gráfico por período** (1D, 1S, 1M, Tudo) e **gráfico de profundidade** do livro (aba "Profundidade").
+16. **Recuperação de senha:** "Esqueci minha senha" na tela de login. O link vale 1 hora e só pode ser usado uma vez.
+    - Com `RESEND_API_KEY` e `MAIL_FROM` configurados no Railway, o link chega por e-mail (serviço Resend).
+    - Sem isso, o admin gera o link em **Admin → Usuários → "Link de senha"** e envia à pessoa.
+17. **Admin → Usuários:** busca por nome/e-mail, saldo, data de cadastro e geração de link de senha.
+18. **App instalável (PWA):** no celular, "Adicionar à tela inicial" instala o Palpita como aplicativo, com ícone próprio. A "casca" do site abre mesmo com internet instável.
 
 ---
 
@@ -153,7 +171,7 @@ palpita/
 ### Banco de dados (criado/migrado automaticamente ao iniciar)
 | Tabela | Conteúdo |
 |---|---|
-| `meta` | versão do esquema (atual: 2) |
+| `meta` | versão do esquema (atual: 3) |
 | `users` | nome, e-mail, hash da senha, saldo (centavos), admin, robô |
 | `api_keys` | hash da chave, prefixo, último uso |
 | `events` | título, descrição, categoria, exclusivo |
@@ -165,6 +183,10 @@ palpita/
 | `settlements` | pagamentos de cada liquidação |
 | `notifications` | avisos para o usuário |
 | `comments` | comentários por evento |
+| `password_resets` | links de redefinição de senha (só o hash, validade, uso único) |
+| `watchlist` | favoritos de cada usuário |
+
+**Migrações:** v1→v2 recriou o banco (estrutura incompatível). **v2→v3 só acrescenta** colunas e tabelas, sem apagar nada: tipo de mercado, piso/teto/unidade, valor apurado, pagamento do Sim, bônus, redefinição de senha e favoritos. Também cria o mercado escalar de exemplo da Selic, uma única vez.
 
 ### API
 | Método | Rota | Descrição |
@@ -187,6 +209,12 @@ palpita/
 | POST | `/api/admin/events` | (admin) criar evento |
 | POST | `/api/admin/markets/:id/close`, `/pause`, `/review`, `/settle` | (admin) ciclo de vida |
 | GET | `/api/admin/stats` | (admin) estatísticas |
+| POST | `/api/bonus` | pegar o bônus diário |
+| POST/DELETE | `/api/watchlist/:eventId` | favoritar / desfavoritar |
+| POST | `/api/password/forgot` · `/api/password/reset` | pedir link / criar nova senha com o token |
+| GET | `/api/admin/users?q=` | (admin) usuários |
+| POST | `/api/admin/users/:id/reset-link` | (admin) gerar link de senha |
+| — | `/api/admin/markets/:id/settle` | aceita também `{value}` para mercados escalares |
 
 ### Segurança
 - Senhas só como hash bcrypt; chaves de API só como hash SHA-256
@@ -207,6 +235,9 @@ palpita/
 | `ADMIN_EMAIL` | e-mail(s) administradores, separados por vírgula |
 | `NODE_ENV` | `production` |
 | `BOT_ENABLED` | opcional; `false` desliga o robô formador de mercado |
+| `RESEND_API_KEY` | opcional; chave do Resend para enviar o e-mail de redefinição de senha |
+| `MAIL_FROM` | opcional; remetente do e-mail, ex.: `Palpita <nao-responda@seudominio.com>` (domínio verificado no Resend) |
+| `APP_URL` | opcional; endereço público usado nos links (padrão: o próprio endereço do site) |
 
 > Nunca coloque valores secretos neste documento nem no código.
 
@@ -230,6 +261,20 @@ palpita/
 
 ## 7. Testes realizados
 
+### v2.1 (15/12/2026): 23 testes automáticos, todos passando
+Os 18 da v2.0 e mais estes:
+- Escalar paga proporcional: Selic 11% → Sim 38¢ / Não 62¢, com saldos conferidos ao centavo
+- Escalar limita entre 0¢ e 100¢ e recusa piso ≥ teto
+- Bônus diário uma vez por dia, sem contar como lucro
+- Favoritos
+- Recuperação de senha: link do admin, uso único, login com a nova senha, sem revelar se o e-mail existe
+
+Também testado:
+- **Migração do banco no ar** (simulada): conta, saldo e ordens abertas da v2 continuam após atualizar; o exemplo escalar não se duplica ao reiniciar
+- **Navegador real:** bônus, busca, favoritos, compra no escalar, gráfico de período e profundidade, criar e liquidar escalar pelo admin, link de senha → nova senha → login, "esqueci a senha", manifest e service worker. Sem erros no console.
+- **Erro corrigido:** quem abria o site direto na tela de login era levado para fora do site depois de entrar. Agora volta para a página onde estava.
+- **Varredura StackHawk (DAST):** não executada; exige conta StackHawk (`HAWK_API_KEY`), indisponível neste ambiente. Os pontos de segurança novos foram revisados no código.
+
 ### v2.0 (15/12/2026): 18 testes automáticos, todos passando
 Cadastro e saldo inicial · ordem limitada com garantia travada · ordem a mercado no preço do maker com taxa de taker correta · ordem que cruza com preço melhor e resto no livro · bloqueio de venda acima do que se tem · venda coberta sem garantia · netting pagando 100¢ por par · cancelamento devolvendo a garantia · saldo insuficiente · limite de posição · ordem a mercado sem ofertas · só admin liquida · liquidação paga vencedores e devolve garantias · **soma zero: o total dos saldos é igual ao inicial menos as taxas** · mercado liquidado não aceita ordens · evento exclusivo liquida os outros como Não · pausa bloqueia negociação · chave de API · evento com vários resultados e taxa de maker · comentários e notificações.
 
@@ -244,14 +289,19 @@ Testes da versão com formador automático (LMSR). Ver histórico.
 
 ---
 
-## 8. Próximos passos sugeridos
-- [ ] Recuperação de senha por e-mail
-- [ ] Domínio próprio (ex.: palpita.com.br)
-- [ ] Bônus diário de Fichas para usuários ativos
-- [ ] Gráfico com candles e profundidade do livro
-- [ ] Contratos escalares com pagamento parcial (a Kalshi tem alguns; hoje as faixas cobrem a maioria dos casos)
-- [ ] App de celular (PWA)
-- [ ] WebSocket com livro completo para usuários de API de alta frequência
+## 8. Próximos passos
+
+Concluído na v2.1: ~~recuperação de senha~~, ~~bônus diário~~, ~~gráfico de profundidade e por período~~, ~~contratos escalares~~, ~~app instalável (PWA)~~.
+
+**Dependem do dono** (precisam de conta, compra ou decisão dele):
+- [ ] **Domínio próprio** (ex.: palpita.com.br): comprar o domínio e depois apontar o DNS para o Railway
+- [ ] **E-mail automático de senha:** criar conta no Resend, verificar o domínio e colocar `RESEND_API_KEY` e `MAIL_FROM` no Railway
+- [ ] **Varredura de segurança StackHawk:** criar conta e fornecer a chave
+
+**Opcionais (melhorias futuras):**
+- [ ] WebSocket com livro completo para robôs de alta frequência (hoje: SSE + API REST)
+- [ ] Velas (candles) no gráfico
+- [ ] Fazer o robô formador usar mais de um preço de referência (hoje: último negócio)
 
 ---
 
@@ -261,6 +311,7 @@ Testes da versão com formador automático (LMSR). Ver histórico.
 |---|---|---|
 | 15/12/2026 | 1.0 | Plataforma inicial: login, mercados Sim/Não, preço automático (LMSR), carteira, ranking, admin. Publicada no Railway. |
 | 15/12/2026 | 1.0.1 | Documento mestre com endereço, deploy, comparação com a Kalshi e situação legal no Brasil |
+| 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 
 ---

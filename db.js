@@ -10,7 +10,7 @@ if (!connectionString) { console.error('DATABASE_URL não definida.'); process.e
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -183,36 +183,74 @@ const SEED = [
     markets: [['Abaixo de 35°C', 15], ['35°C a 36,9°C', 43], ['37°C ou mais', 42]] },
 ];
 
-async function seed() {
-  for (const e of SEED) {
-    const ev = await pool.query(
-      'INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
-      [e.title, e.description || '', e.category, !!e.exclusive]);
-    const list = e.markets || [[e.title, e.p]];
-    let sort = 0;
-    for (const [title, p] of list) {
-      const rules = e.rules || `Resolve como SIM se o resultado for "${title}". ${e.description || ''}`.trim();
-      const m = await pool.query(
-        `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, sort)
-         VALUES ($1,$2,$3,$4,$5,$6,$6,$7) RETURNING id`,
-        [ev.rows[0].id, title, rules, e.source || '', e.close + 'T23:59:00-03:00', p, sort++]);
-      await pool.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [m.rows[0].id, p]);
-    }
+// v3: contratos escalares, bônus diário, recuperação de senha, favoritos. Migração SEM apagar dados.
+const SCHEMA_V3 = `
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'binary';      -- binary | scalar
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS floor_value DOUBLE PRECISION;            -- escalar: valor que paga 0¢ ao Sim
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS cap_value DOUBLE PRECISION;              -- escalar: valor que paga 100¢ ao Sim
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS unit TEXT NOT NULL DEFAULT '';
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS settle_value DOUBLE PRECISION;           -- escalar: valor apurado
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS yes_payout INT;                          -- quanto cada Sim pagou (0–100)
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_bonus_on DATE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_total BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS password_resets (
+  token_hash TEXT PRIMARY KEY,
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS watchlist (
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  event_id INT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, event_id)
+);
+UPDATE markets SET yes_payout = CASE outcome WHEN 'YES' THEN 100 WHEN 'NO' THEN 0 END WHERE status='settled' AND yes_payout IS NULL;
+`;
+
+async function createEvent(e) {
+  const ev = await pool.query(
+    'INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
+    [e.title, e.description || '', e.category, !!e.exclusive]);
+  const list = e.markets || [[e.title, e.p]];
+  let sort = 0;
+  for (const [title, p] of list) {
+    const rules = e.rules || `Resolve como SIM se o resultado for "${title}". ${e.description || ''}`.trim();
+    const m = await pool.query(
+      `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, sort, kind, floor_value, cap_value, unit)
+       VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11) RETURNING id`,
+      [ev.rows[0].id, title, rules, e.source || '', e.close + 'T23:59:00-03:00', p, sort++,
+       e.kind || 'binary', e.floor ?? null, e.cap ?? null, e.unit || '']);
+    await pool.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [m.rows[0].id, p]);
   }
-  console.log('Eventos de exemplo criados.');
 }
+
+const SCALAR_EXAMPLE = {
+  title: 'Qual será a taxa Selic no fim de 2027?', category: 'Economia', close: '2027-12-31', p: 50,
+  kind: 'scalar', floor: 8, cap: 16, unit: '%',
+  description: 'Contrato escalar: paga de forma proporcional ao valor final, entre 8% e 16%.',
+  source: 'Banco Central do Brasil — meta da Selic (Copom)',
+  rules: 'Valor apurado: meta da taxa Selic vigente em 31/12/2027. Cada contrato de SIM paga (valor − 8) ÷ (16 − 8) × 100¢, limitado entre 0¢ e 100¢; cada contrato de NÃO paga o restante. Ex.: Selic de 12% → SIM recebe 50¢ e NÃO recebe 50¢.',
+};
 
 async function init() {
   await pool.query('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
   const v = await pool.query("SELECT value FROM meta WHERE key='schema_version'");
-  const current = v.rows[0] ? parseInt(v.rows[0].value, 10) : 1;
-  if (current < SCHEMA_VERSION) {
-    // Migração da v1 (formador automático LMSR) para a v2 (livro de ofertas): estrutura nova.
-    console.log(`Migrando banco da versão ${current} para ${SCHEMA_VERSION}...`);
+  const hasUsers = (await pool.query("SELECT to_regclass('public.users') AS t")).rows[0].t;
+  const current = v.rows[0] ? parseInt(v.rows[0].value, 10) : (hasUsers ? 1 : 0);
+  if (current === 1) {
+    // v1 (formador automático LMSR) -> v2 (livro de ofertas): estrutura incompatível, recria.
+    console.log('Migrando banco da versão 1 para a 2...');
     await pool.query(`DROP TABLE IF EXISTS comments, notifications, settlements, price_history, trades,
       positions, orders, markets, events, api_keys, users CASCADE`);
   }
   await pool.query(SCHEMA);
+  await pool.query(SCHEMA_V3);
+  if (current >= 2 && current < 3) {
+    console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
+    await createEvent(SCALAR_EXAMPLE);
+  }
   await pool.query(`INSERT INTO meta (key, value) VALUES ('schema_version', $1)
     ON CONFLICT (key) DO UPDATE SET value=$1`, [String(SCHEMA_VERSION)]);
 
@@ -222,7 +260,7 @@ async function init() {
     [BOT_EMAIL, 'bot:' + crypto.randomBytes(16).toString('hex')]);
 
   const { rows } = await pool.query('SELECT COUNT(*)::int AS n FROM events');
-  if (rows[0].n === 0) await seed();
+  if (rows[0].n === 0) { for (const e of [...SEED, SCALAR_EXAMPLE]) await createEvent(e); console.log('Eventos de exemplo criados.'); }
 }
 
 module.exports = { pool, init, START_BALANCE, BOT_EMAIL };

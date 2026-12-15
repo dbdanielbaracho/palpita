@@ -156,3 +156,68 @@ test('comentários e notificações', async () => {
   const n = (await B('/notifications'))._data;
   assert.ok(n.some(x => /liquidado/.test(x.text)));
 });
+
+// ---------- v2.1 ----------
+test('contrato escalar: paga proporcional ao valor apurado', async () => {
+  const ev = (await A('/events'))._data.find(e => e.title.includes('Selic'));
+  const sm = ev.markets[0];
+  assert.equal(sm.kind, 'scalar'); assert.equal(sm.floor_value, 8); assert.equal(sm.cap_value, 16);
+  const b0 = await bal(B), c0 = await bal(C);
+  await B('/orders', 'POST', { marketId: sm.id, side: 'YES', action: 'BUY', type: 'limit', price: 50, qty: 10 });
+  const r = await C('/orders', 'POST', { marketId: sm.id, side: 'NO', action: 'BUY', type: 'market', qty: 10 });
+  assert.equal(r.filled, 10);
+  // Selic final 11% → Sim paga (11−8)/(16−8) = 37,5% → 38¢; Não paga 62¢
+  const s = await A(`/admin/markets/${sm.id}/settle`, 'POST', { value: 11 });
+  assert.equal(s.yesPay, 38);
+  assert.equal(await bal(B), b0 - 500 + 380);
+  assert.equal(await bal(C), c0 - 500 - r.fees + 620);
+  const m = (await A(`/markets/${sm.id}`))._data.market;
+  assert.equal(m.status, 'settled'); assert.equal(m.settle_value, 11); assert.equal(m.chance, 38);
+});
+
+test('escalar: valor fora da faixa fica limitado entre 0¢ e 100¢', async () => {
+  const r = await A('/admin/events', 'POST', { title: 'Quantos gols no clássico de teste?', category: 'Esportes', kind: 'scalar',
+    floor_value: 0, cap_value: 4, unit: ' gols', close_at: new Date(Date.now() + 864e5).toISOString(), initial_price: 50 });
+  const id = (await A(`/events/${r.id}`))._data.markets[0].id;
+  const s = await A(`/admin/markets/${id}/settle`, 'POST', { value: 9 });
+  assert.equal(s.yesPay, 100);
+  const bad = await A('/admin/events', 'POST', { title: 'Escalar inválido de teste', category: 'Esportes', kind: 'scalar',
+    floor_value: 5, cap_value: 5, close_at: new Date(Date.now() + 864e5).toISOString() });
+  assert.equal(bad.status, 400);
+});
+
+test('bônus diário: uma vez por dia e não conta como lucro', async () => {
+  const before = await bal(B);
+  assert.equal((await B('/me')).user.bonus_available, true);
+  const r = await B('/bonus', 'POST');
+  assert.equal(r.amount, 5000);
+  assert.equal(await bal(B), before + 5000);
+  assert.equal((await B('/bonus', 'POST')).status, 400);
+  assert.equal((await B('/me')).user.bonus_available, false);
+  const pf = await B('/portfolio');
+  assert.equal(pf.bonus, 5000);
+  assert.equal(pf.pnl, pf.total - 100000 - 5000);
+});
+
+test('favoritos', async () => {
+  assert.equal((await B('/watchlist/1', 'POST')).ok, true);
+  assert.equal((await B('/events'))._data.find(e => e.id === 1).watched, true);
+  assert.equal((await C('/events'))._data.find(e => e.id === 1).watched, false);
+  await B('/watchlist/1', 'DELETE');
+  assert.equal((await B('/events'))._data.find(e => e.id === 1).watched, false);
+});
+
+test('recuperação de senha pelo link do admin', async () => {
+  const users = (await A('/admin/users?q=carla'))._data;
+  assert.equal(users.length, 1);
+  assert.equal((await B(`/admin/users/${users[0].id}/reset-link`, 'POST')).status, 403);
+  const { link } = await A(`/admin/users/${users[0].id}/reset-link`, 'POST');
+  const token = new URL(link.replace('/#/', '/')).searchParams.get('token');
+  const anon = client();
+  assert.equal((await anon('/password/reset', 'POST', { token, password: 'novaSenha1' })).ok, true);
+  assert.equal((await anon('/me')).user.name, 'Carla');
+  assert.equal((await client()('/password/reset', 'POST', { token, password: 'outra123' })).status, 400); // link só vale uma vez
+  const email = users[0].email;
+  assert.equal((await client()('/login', 'POST', { email, password: 'novaSenha1' })).ok, true);
+  assert.equal((await client()('/password/forgot', 'POST', { email: 'naoexiste@x.com' })).ok, true); // não revela
+});

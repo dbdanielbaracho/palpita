@@ -12,6 +12,13 @@ const fmtDate = d => new Date(d).toLocaleDateString('pt-BR', { day: '2-digit', m
 const fmtDT = d => new Date(d).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 const sideLbl = s => s === 'YES' ? 'Sim' : 'Não';
 const cls = n => n >= 0 ? 'pos' : 'neg';
+const isScalar = m => m.kind === 'scalar';
+const implied = m => m.floor_value + (m.chance / 100) * (m.cap_value - m.floor_value);
+const fmtVal = (m, v) => nf(v, Math.abs(m.cap_value - m.floor_value) >= 100 ? 0 : 2) + (m.unit || '');
+async function toggleWatch(eventId, on) {
+  if (!me) { location.hash = '#/entrar'; return; }
+  await api('/watchlist/' + eventId, { method: on ? 'POST' : 'DELETE' });
+}
 
 async function api(path, opts = {}) {
   const res = await fetch('/api' + path, {
@@ -40,7 +47,12 @@ async function refreshMe() {
   document.body.classList.toggle('admin', !!me?.is_admin);
   $('#balance').textContent = me ? `${F(me.balance)} Fichas` : '';
   const b = $('#bellCount'); if (b) { b.textContent = me?.unread || ''; b.hidden = !me?.unread; }
+  const bonus = $('#bonusBtn'); if (bonus) bonus.hidden = !me?.bonus_available;
 }
+$('#bonusBtn').onclick = async () => {
+  try { const r = await api('/bonus', { method: 'POST' }); toast(`Bônus diário: +${F(r.amount)} Fichas!`); await refreshMe(); current?.refresh?.(); }
+  catch (e) { toast(e.message); refreshMe(); }
+};
 $('#logoutBtn').onclick = async () => { await api('/logout', { method: 'POST' }); await refreshMe(); location.hash = '#/'; };
 
 // ---------- tempo real ----------
@@ -61,6 +73,7 @@ function connectStream() {
 
 // ---------- componentes ----------
 function statusBadge(m) {
+  if (m.status === 'settled' && isScalar(m)) return `<span class="badge">Apurado: ${fmtVal(m, m.settle_value)} · Sim pagou ${m.yes_payout}¢</span>`;
   if (m.status === 'settled') return `<span class="badge badge-${m.outcome === 'YES' ? 'yes' : 'no'}">Resultado: ${sideLbl(m.outcome)}</span>`;
   if (m.under_review) return '<span class="badge badge-warn">Resultado em revisão</span>';
   if (m.status === 'closed') return '<span class="badge">Encerrado</span>';
@@ -74,33 +87,64 @@ function eventCard(e) {
   const single = e.markets.length === 1, m = e.markets[0];
   const href = single ? `#/mercado/${m.id}` : `#/evento/${e.id}`;
   const body = single ? `
-    <div class="prob"><span class="pct">${m.chance}%</span><div class="bar"><i style="width:${m.chance}%"></i></div></div>
+    ${isScalar(m) ? `<div class="scalar-line"><span class="muted small">Valor esperado</span><b>${fmtVal(m, implied(m))}</b><span class="muted small">faixa ${fmtVal(m, m.floor_value)} – ${fmtVal(m, m.cap_value)}</span></div>`
+      : `<div class="prob"><span class="pct">${m.chance}%</span><div class="bar"><i style="width:${m.chance}%"></i></div></div>`}
     <div class="btns"><span class="pill pill-yes">Sim ${yesBtnPrice(m)}¢</span><span class="pill pill-no">Não ${noBtnPrice(m)}¢</span></div>` : `
     <div class="outcomes">${e.markets.slice(0, 3).map(o => `<div class="orow"><span class="oname">${esc(o.title)}</span>
       <span class="ochance">${o.status === 'settled' ? (o.outcome === 'YES' ? '✔' : '—') : o.chance + '%'}</span></div>`).join('')}
       ${e.markets.length > 3 ? `<div class="more">+${e.markets.length - 3} resultado(s)</div>` : ''}</div>`;
   return `<a class="card mcard" href="${href}">
-    <div class="cat">${esc(e.category)}${e.markets.length > 1 ? ' · ' + e.markets.length + ' resultados' : ''}</div>
+    <div class="cat"><span>${esc(e.category)}${e.markets.length > 1 ? ' · ' + e.markets.length + ' resultados' : ''}${isScalar(m) ? ' · escalar' : ''}</span>
+      <button class="star ${e.watched ? 'on' : ''}" data-watch="${e.id}" title="${e.watched ? 'Remover dos favoritos' : 'Adicionar aos favoritos'}" aria-label="Favorito">${e.watched ? '★' : '☆'}</button></div>
     <div class="title">${esc(e.title)}</div>${body}
     <div class="meta"><span>Vol. ${nf(e.volume, 0)} contratos</span>${single ? statusBadge(m) : (e.open ? `<span>Encerra ${fmtDate(e.close_at)}</span>` : '<span class="badge">Encerrado</span>')}</div>
   </a>`;
 }
 
-function drawChart(history, canvas) {
-  if (!window.Chart) { setTimeout(() => drawChart(history, canvas), 150); return; }
+const PERIODS = { '1D': 864e5, '1S': 7 * 864e5, '1M': 30 * 864e5, 'Tudo': Infinity };
+function drawChart(history, canvas, period = 'Tudo', mk = null) {
+  if (!window.Chart) { setTimeout(() => drawChart(history, canvas, period, mk), 150); return; }
   if (!canvas || !canvas.isConnected) return;
+  const since = Date.now() - PERIODS[period];
+  const before = history.filter(h => new Date(h.t).getTime() < since).at(-1);
+  history = history.filter(h => new Date(h.t).getTime() >= since);
+  if (before) history = [{ t: new Date(since).toISOString(), p: before.p }, ...history];
+  if (!history.length) return;
   const dark = document.documentElement.dataset.theme === 'dark';
   const color = dark ? '#34d399' : '#059669', grid = dark ? 'rgba(148,163,184,.12)' : 'rgba(15,23,42,.06)', muted = dark ? '#94a3b8' : '#64748b';
   const pts = history.length === 1 ? [history[0], { t: new Date().toISOString(), p: history[0].p }] : history.concat([{ t: new Date().toISOString(), p: history.at(-1).p }]);
   if (chart) chart.destroy();
+  const sc = mk && isScalar(mk);
+  const val = p => sc ? mk.floor_value + p / 100 * (mk.cap_value - mk.floor_value) : p;
   chart = new Chart(canvas, {
     type: 'line',
-    data: { labels: pts.map(h => fmtDT(h.t)), datasets: [{ data: pts.map(h => h.p), borderColor: color, borderWidth: 2.5,
+    data: { labels: pts.map(h => fmtDT(h.t)), datasets: [{ data: pts.map(h => val(h.p)), borderColor: color, borderWidth: 2.5,
       backgroundColor: color + '1a', fill: true, pointRadius: 0, stepped: 'before' }] },
     options: { maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false },
-      plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => ` Sim: ${c.parsed.y}%` } } },
-      scales: { y: { min: 0, max: 100, ticks: { callback: v => v + '%', color: muted }, grid: { color: grid } },
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => sc ? ` Valor esperado: ${fmtVal(mk, c.parsed.y)}` : ` Sim: ${c.parsed.y}%` } } },
+      scales: { y: { min: sc ? mk.floor_value : 0, max: sc ? mk.cap_value : 100, ticks: { callback: v => sc ? fmtVal(mk, v) : v + '%', color: muted }, grid: { color: grid } },
         x: { ticks: { maxTicksLimit: 5, color: muted }, grid: { display: false } } } },
+  });
+}
+
+let depthChart = null;
+function drawDepth(bids, asks, canvas) {
+  if (!window.Chart) { setTimeout(() => drawDepth(bids, asks, canvas), 150); return; }
+  if (!canvas || !canvas.isConnected) return;
+  const dark = document.documentElement.dataset.theme === 'dark';
+  const muted = dark ? '#94a3b8' : '#64748b', grid = dark ? 'rgba(148,163,184,.12)' : 'rgba(15,23,42,.06)';
+  let acc = 0; const b = [...bids].sort((x, y) => y.price - x.price).map(r => ({ x: r.price, y: (acc += r.qty) }));
+  acc = 0; const a = [...asks].sort((x, y) => x.price - y.price).map(r => ({ x: r.price, y: (acc += r.qty) }));
+  if (depthChart) depthChart.destroy();
+  depthChart = new Chart(canvas, {
+    type: 'line',
+    data: { datasets: [
+      { label: 'Compras de Sim', data: b.reverse(), borderColor: '#059669', backgroundColor: '#05966926', fill: true, stepped: true, pointRadius: 0 },
+      { label: 'Vendas de Sim', data: a, borderColor: '#dc2626', backgroundColor: '#dc262626', fill: true, stepped: true, pointRadius: 0 } ] },
+    options: { maintainAspectRatio: false, animation: false, parsing: false,
+      plugins: { legend: { labels: { color: muted } }, tooltip: { callbacks: { label: c => ` ${c.dataset.label}: ${nf(c.parsed.y, 0)} contratos até ${c.parsed.x}¢` } } },
+      scales: { x: { type: 'linear', min: 0, max: 100, ticks: { callback: v => v + '¢', color: muted }, grid: { color: grid } },
+        y: { beginAtZero: true, ticks: { color: muted }, grid: { color: grid } } } },
   });
 }
 
@@ -120,17 +164,27 @@ function bindComments(eventId, after) {
 }
 
 // ---------- páginas ----------
+let homeQuery = '';
 async function pageHome(params) {
   const cat = params.get('cat') || '';
+  const norm = t => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
   const render = async () => {
     const events = await api('/events');
-    const list = cat ? events.filter(e => e.category === cat) : events;
+    const q = norm(homeQuery);
+    let list = cat === 'favoritos' ? events.filter(e => e.watched) : cat ? events.filter(e => e.category === cat) : events;
+    if (q) list = list.filter(e => norm(e.title + ' ' + e.category + ' ' + e.markets.map(m => m.title).join(' ')).includes(q));
     app.innerHTML = `
       <h1>Preveja o futuro</h1>
       <p class="sub">Negocie "Sim" ou "Não" sobre eventos reais com outras pessoas. O preço mostra a chance que o mercado dá para cada resultado. <a href="#/como-funciona" class="link">Como funciona</a></p>
+      <input id="search" class="search" type="search" placeholder="Buscar mercados (ex.: dólar, Flamengo, Grammy)" value="${esc(homeQuery)}">
       <div class="chips"><a class="chip ${!cat ? 'active' : ''}" href="#/">Todos</a>
+        ${me ? `<a class="chip ${cat === 'favoritos' ? 'active' : ''}" href="#/?cat=favoritos">★ Favoritos</a>` : ''}
         ${categories.map(c => `<a class="chip ${cat === c ? 'active' : ''}" href="#/?cat=${encodeURIComponent(c)}">${esc(c)}</a>`).join('')}</div>
-      ${list.length ? `<div class="grid">${list.map(eventCard).join('')}</div>` : '<div class="empty">Nenhum mercado nesta categoria ainda.</div>'}`;
+      ${list.length ? `<div class="grid">${list.map(eventCard).join('')}</div>` : `<div class="empty">${q ? 'Nada encontrado para essa busca.' : cat === 'favoritos' ? 'Toque na ☆ de um mercado para acompanhá-lo aqui.' : 'Nenhum mercado nesta categoria ainda.'}</div>`}`;
+    const sInput = $('#search');
+    sInput.oninput = () => { homeQuery = sInput.value; clearTimeout(sInput._t); sInput._t = setTimeout(async () => { await render(); const n = $('#search'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }, 250); };
+    $$('[data-watch]').forEach(b => b.onclick = async ev => { ev.preventDefault(); ev.stopPropagation();
+      try { await toggleWatch(b.dataset.watch, !b.classList.contains('on')); await render(); } catch (e) { toast(e.message); } });
   };
   current = { kind: 'home', refresh: render };
   await render();
@@ -160,7 +214,7 @@ async function pageEvent(id) {
 }
 
 async function pageMarket(id, params) {
-  const state = { tab: 'BUY', side: params.get('lado') === 'NO' ? 'NO' : 'YES', type: 'limit', price: null, qty: 10 };
+  const state = { tab: 'BUY', side: params.get('lado') === 'NO' ? 'NO' : 'YES', type: 'limit', price: null, qty: 10, period: 'Tudo', bookView: 'table' };
   let d = await api('/markets/' + id);
   if (state.price == null) state.price = state.side === 'YES' ? (d.market.ask ?? d.market.chance) : (d.market.bid != null ? 100 - d.market.bid : 100 - d.market.chance);
   const multi = d.siblings.length > 1;
@@ -184,13 +238,20 @@ async function pageMarket(id, params) {
     const m = d.market;
     $('#head').innerHTML = `
       ${multi ? `<div class="sibs">${d.siblings.map(s => `<a href="#/mercado/${s.id}" class="chip ${s.id === m.id ? 'active' : ''}">${esc(s.title)}</a>`).join('')}</div>` : ''}
-      <div class="badge">${esc(d.event.category)}</div>
+      <div class="headrow"><div class="badge">${esc(d.event.category)}${isScalar(m) ? ' · escalar' : ''}</div>
+        <button class="star ${d.watched ? 'on' : ''}" id="starBtn" title="Favorito" aria-label="Favorito">${d.watched ? '★ Favorito' : '☆ Favoritar'}</button></div>
       <h1>${multi ? `${esc(d.event.title)} <span class="muted">— ${esc(m.title)}</span>` : esc(m.title)}</h1>
-      <div class="bigprob"><b>${m.chance}%</b><span>de chance de "Sim"</span>
-        ${m.bid != null || m.ask != null ? `<span class="spread">Compra ${m.bid ?? '—'}¢ · Venda ${m.ask ?? '—'}¢</span>` : ''}</div>
+      ${isScalar(m) ? `<div class="bigprob"><b>${fmtVal(m, m.status === 'settled' ? m.settle_value : implied(m))}</b><span>${m.status === 'settled' ? 'valor apurado' : 'valor esperado pelo mercado'}</span>
+          ${m.bid != null || m.ask != null ? `<span class="spread">Compra ${m.bid ?? '—'}¢ · Venda ${m.ask ?? '—'}¢</span>` : ''}</div>
+        <div class="scalarbox">Contrato escalar: o <b>Sim</b> paga proporcionalmente ao valor final. ${fmtVal(m, m.floor_value)} ou menos → Sim recebe 0¢ · ${fmtVal(m, m.cap_value)} ou mais → Sim recebe 100¢ · no meio, proporcional. O <b>Não</b> recebe o restante. Preço atual do Sim: ${m.chance}¢.</div>`
+      : `<div class="bigprob"><b>${m.chance}%</b><span>de chance de "Sim"</span>
+        ${m.bid != null || m.ask != null ? `<span class="spread">Compra ${m.bid ?? '—'}¢ · Venda ${m.ask ?? '—'}¢</span>` : ''}</div>`}
+      <div class="periods">${Object.keys(PERIODS).map(k => `<button data-period="${k}" class="${state.period === k ? 'active' : ''}">${k}</button>`).join('')}</div>
       <div class="chart-box"><canvas id="chart"></canvas></div>
       <div class="meta" style="margin-top:12px"><span>Volume: ${nf(m.volume, 0)} contratos</span>${statusBadge(m)}</div>`;
-    drawChart(d.history, $('#chart'));
+    drawChart(d.history, $('#chart'), state.period, m);
+    $$('[data-period]').forEach(b => b.onclick = () => { state.period = b.dataset.period; renderHead(); });
+    $('#starBtn').onclick = async () => { try { await toggleWatch(d.event.id, !d.watched); d.watched = !d.watched; renderHead(); } catch (e) { toast(e.message); } };
   }
 
   function renderBook() {
@@ -199,7 +260,14 @@ async function pageMarket(id, params) {
     const max = Math.max(1, ...asks.map(r => r.qty), ...bids.map(r => r.qty));
     const row = (r, kind) => `<div class="brow ${kind}" data-price="${r.price}" data-kind="${kind}"><i style="width:${r.qty / max * 100}%"></i>
       <span class="bp">${r.price}¢</span><span class="bq">${nf(r.qty, 0)}</span><span class="bt">${F(r.qty * r.price)}</span></div>`;
-    $('#book').innerHTML = !asks.length && !bids.length ? '<div class="muted">Nenhuma oferta no momento. Coloque uma ordem limitada para abrir o livro.</div>' : `
+    const toggle = `<div class="periods bookview"><button data-bv="table" class="${state.bookView === 'table' ? 'active' : ''}">Tabela</button><button data-bv="depth" class="${state.bookView === 'depth' ? 'active' : ''}">Profundidade</button></div>`;
+    if (state.bookView === 'depth' && (asks.length || bids.length)) {
+      $('#book').innerHTML = toggle + '<div class="chart-box depth"><canvas id="depth"></canvas></div><p class="small muted">Verde: contratos que as pessoas querem comprar até cada preço. Vermelho: contratos à venda até cada preço.</p>';
+      drawDepth(bids, asks, $('#depth'));
+      $$('[data-bv]').forEach(b => b.onclick = () => { state.bookView = b.dataset.bv; renderBook(); });
+      return;
+    }
+    $('#book').innerHTML = !asks.length && !bids.length ? '<div class="muted">Nenhuma oferta no momento. Coloque uma ordem limitada para abrir o livro.</div>' : toggle + `
       <div class="bhead"><span>Preço do Sim</span><span>Contratos</span><span>Total (Fichas)</span></div>
       <div class="blabel neg">Vendas de Sim (= compras de Não)</div>
       ${asks.slice(-8).map(r => row(r, 'ask')).join('') || '<div class="muted small">—</div>'}
@@ -207,6 +275,7 @@ async function pageMarket(id, params) {
       ${bids.slice(0, 8).map(r => row(r, 'bid')).join('') || '<div class="muted small">—</div>'}
       <div class="blabel pos">Compras de Sim</div>
       <p class="small muted">Clique em um preço para usá-lo na sua ordem.</p>`;
+    $$('[data-bv]').forEach(b => b.onclick = () => { state.bookView = b.dataset.bv; renderBook(); });
     $$('#book .brow').forEach(el => el.onclick = () => {
       const p = +el.dataset.price;
       // Clicar numa venda de Sim = comprar Sim nesse preço; clicar numa compra de Sim = vender Sim nesse preço
@@ -221,7 +290,7 @@ async function pageMarket(id, params) {
     $('#rules').innerHTML = `<div class="rules">${esc(m.rules)}</div>
       <div class="kv"><span>Fonte oficial</span><b>${esc(m.source) || '—'}</b></div>
       <div class="kv"><span>Encerramento</span><b>${new Date(m.close_at).toLocaleString('pt-BR')}</b></div>
-      <div class="kv"><span>Pagamento</span><b>100¢ (1 Ficha) por contrato vencedor</b></div>
+      <div class="kv"><span>Pagamento</span><b>${isScalar(m) ? `Proporcional: Sim recebe de 0¢ (${fmtVal(m, m.floor_value)}) a 100¢ (${fmtVal(m, m.cap_value)}); Não recebe o restante` : '100¢ (1 Ficha) por contrato vencedor'}</b></div>
       <div class="kv"><span>Taxa taker / maker</span><b>${nf(m.taker_fee_rate * 100, 2)}% / ${nf(m.maker_fee_rate * 100, 2)}% × C × P × (1−P)</b></div>
       <div class="kv"><span>Limite de posição</span><b>${nf(m.position_limit, 0)} contratos</b></div>
       ${m.recurrence !== 'none' ? `<div class="kv"><span>Recorrência</span><b>${m.recurrence === 'daily' ? 'Diária' : 'Semanal'}</b></div>` : ''}`;
@@ -256,7 +325,7 @@ async function pageMarket(id, params) {
       <div class="kv"><span>Lucro realizado</span><b class="${cls(pos.realized)}">${SF(pos.realized)}</b></div></div>` : '';
     if (m.status !== 'open' || m.paused) {
       panel.innerHTML = `<h2>${m.paused ? 'Negociação pausada' : 'Negociação encerrada'}</h2><p class="sub">${m.status === 'settled'
-        ? `Resultado: <b>${sideLbl(m.outcome)}</b>. Os contratos vencedores já foram pagos.`
+        ? (isScalar(m) ? `Valor apurado: <b>${fmtVal(m, m.settle_value)}</b>. Cada Sim pagou ${m.yes_payout}¢ e cada Não pagou ${100 - m.yes_payout}¢.` : `Resultado: <b>${sideLbl(m.outcome)}</b>. Os contratos vencedores já foram pagos.`)
         : m.under_review ? 'O resultado está em revisão pela administração.' : m.paused ? 'A administração pausou temporariamente este mercado.' : 'Aguardando a definição do resultado.'}</p>${posHtml}`;
       return;
     }
@@ -286,7 +355,7 @@ async function pageMarket(id, params) {
       <div class="summary" id="summary"></div>
       <button class="btn btn-block ${state.side === 'YES' ? 'btn-yes' : 'btn-no'}" id="go">${sell ? 'Vender' : 'Comprar'} ${sideLbl(state.side)}</button>
       <div class="err" id="err"></div>
-      <div class="note">Contrato vencedor paga 100¢. Disponível: ${F(me.balance)} Fichas.</div>
+      <div class="note">${isScalar(m) ? 'Escalar: Sim + Não sempre somam 100¢ na liquidação.' : 'Contrato vencedor paga 100¢.'} Disponível: ${F(me.balance)} Fichas.</div>
       ${posHtml}`;
     $$('[data-tab]', panel).forEach(b => b.onclick = () => { state.tab = b.dataset.tab; state.price = suggested(); renderPanel(); });
     $$('[data-side]', panel).forEach(b => b.onclick = () => { state.side = b.dataset.side; state.price = suggested(); renderPanel(); });
@@ -320,7 +389,7 @@ async function pageMarket(id, params) {
         ${q.resting ? `<div><span>Fica no livro</span><b>${nf(q.resting, 0)} a ${price}¢</b></div>` : ''}
         ${!sell && q.resting ? `<div><span>Garantia travada</span><b>${F(q.restingCollateral)} Fichas</b></div>` : ''}
         ${!q.filled && !q.resting ? '<div class="muted">Sem ofertas para executar a mercado agora.</div>' : ''}
-        ${!sell ? `<div><span>Recebe se acertar</span><b class="pos">${F(q.payoutIfWin)} Fichas</b></div>` : ''}`;
+        ${!sell ? `<div><span>${isScalar(d.market) ? 'Recebe no máximo' : 'Recebe se acertar'}</span><b class="pos">${F(q.payoutIfWin)} Fichas</b></div>` : ''}`;
     } catch (e) { box.innerHTML = `<div class="neg">${esc(e.message)}</div>`; }
   }
 
@@ -436,24 +505,65 @@ function pageAuth() {
         <label for="password">Senha</label><input id="password" type="password" required minlength="6" autocomplete="${reg ? 'new-password' : 'current-password'}">
         <button class="btn btn-primary btn-block" style="margin-top:16px">${reg ? 'Criar conta' : 'Entrar'}</button>
         <div class="err" id="authErr"></div></form>
-      <div class="switch">${reg ? 'Já tem conta? <a id="sw">Entrar</a>' : 'Novo por aqui? <a id="sw">Criar conta</a>'}</div></div>`;
+      <div class="switch">${reg ? 'Já tem conta? <a id="sw">Entrar</a>' : 'Novo por aqui? <a id="sw">Criar conta</a> · <a href="#/esqueci">Esqueci minha senha</a>'}</div></div>`;
     $('#sw').onclick = () => { mode = reg ? 'login' : 'register'; render(); };
     $('#authForm').onsubmit = async e => {
       e.preventDefault();
       const body = { email: $('#email').value, password: $('#password').value };
       if (reg) body.name = $('#name').value;
       try { await api(reg ? '/register' : '/login', { method: 'POST', body }); await refreshMe();
-        toast(reg ? 'Conta criada! Você ganhou 1.000 Fichas.' : 'Bem-vindo!'); history.length > 1 ? history.back() : (location.hash = '#/'); }
+        toast(reg ? 'Conta criada! Você ganhou 1.000 Fichas.' : 'Bem-vindo!'); location.hash = returnTo || '#/'; }
       catch (err) { $('#authErr').textContent = err.message; }
     };
   }
   render();
 }
 
+function userRows(users) {
+  return users.map(u => `<tr><td>${esc(u.name)}${u.is_admin ? ' <span class="badge">admin</span>' : ''}</td><td>${esc(u.email)}</td>
+    <td class="num">${F(u.balance)}</td><td>${fmtDate(u.created_at)}</td>
+    <td class="num"><button class="btn btn-ghost btn-sm" data-reset="${u.id}" data-name="${esc(u.name)}">Link de senha</button></td></tr>`).join('')
+    || '<tr><td colspan="5" class="muted">Nenhum usuário.</td></tr>';
+}
+
+function pageForgot() {
+  current = { kind: 'auth' };
+  app.innerHTML = `<div class="card auth-box"><h2>Esqueci minha senha</h2>
+    <p class="sub">Informe seu e-mail. Se ele estiver cadastrado, enviaremos um link para criar uma nova senha.</p>
+    <form id="fForm"><label for="email">E-mail</label><input id="email" type="email" required autocomplete="email">
+      <button class="btn btn-primary btn-block" style="margin-top:16px">Enviar link</button></form>
+    <div id="fMsg" class="sub" style="margin-top:12px"></div>
+    <div class="switch"><a href="#/entrar">Voltar para entrar</a></div></div>`;
+  $('#fForm').onsubmit = async e => {
+    e.preventDefault();
+    try {
+      const r = await api('/password/forgot', { method: 'POST', body: { email: $('#email').value } });
+      $('#fMsg').innerHTML = r.email_enabled
+        ? 'Pronto! Se o e-mail estiver cadastrado, o link chega em alguns minutos (veja também o spam). Ele vale por 1 hora.'
+        : 'Pedido registrado. O envio automático de e-mail ainda não está ativo: fale com a administração do Palpita, que pode gerar o seu link de redefinição.';
+    } catch (err) { $('#fMsg').textContent = err.message; }
+  };
+}
+
+function pageReset(params) {
+  current = { kind: 'auth' };
+  const token = params.get('token') || '';
+  app.innerHTML = `<div class="card auth-box"><h2>Criar nova senha</h2>
+    <form id="rForm"><label for="pw">Nova senha</label><input id="pw" type="password" minlength="6" required autocomplete="new-password">
+      <label for="pw2">Repita a nova senha</label><input id="pw2" type="password" minlength="6" required autocomplete="new-password">
+      <button class="btn btn-primary btn-block" style="margin-top:16px">Salvar e entrar</button><div class="err" id="rErr"></div></form></div>`;
+  $('#rForm').onsubmit = async e => {
+    e.preventDefault();
+    if ($('#pw').value !== $('#pw2').value) { $('#rErr').textContent = 'As senhas não são iguais.'; return; }
+    try { await api('/password/reset', { method: 'POST', body: { token, password: $('#pw').value } }); await refreshMe(); toast('Senha alterada!'); location.hash = '#/'; }
+    catch (err) { $('#rErr').textContent = err.message; }
+  };
+}
+
 async function pageAdmin() {
   if (!me?.is_admin) { app.innerHTML = '<div class="empty">Apenas administradores.</div>'; return; }
   const render = async () => {
-    const [events, stats] = await Promise.all([api('/events'), api('/admin/stats')]);
+    const [events, stats, users] = await Promise.all([api('/events'), api('/admin/stats'), api('/admin/users')]);
     const inAWeek = new Date(Date.now() + 7 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
     app.innerHTML = `
       <h1>Painel do administrador</h1>
@@ -466,7 +576,14 @@ async function pageAdmin() {
       </div>
       <div class="card"><h2>Novo evento</h2>
         <form id="newEv">
+          <label for="kind">Tipo</label><select id="kind"><option value="binary">Sim/Não ou vários resultados/faixas</option><option value="scalar">Escalar (paga proporcional ao valor final)</option></select>
           <label for="t">Título / pergunta</label><input id="t" required placeholder="Ex.: Quem vence o Big Brother 2027?  ou  O Corinthians vence no domingo?">
+          <div class="form-grid" id="scalarFields" hidden>
+            <div><label for="fl">Piso (Sim paga 0¢)</label><input id="fl" type="number" step="any" placeholder="Ex.: 8"></div>
+            <div><label for="cp">Teto (Sim paga 100¢)</label><input id="cp" type="number" step="any" placeholder="Ex.: 16"></div>
+            <div><label for="un">Unidade</label><input id="un" placeholder="Ex.: %, gols, °C"></div>
+            <div><label for="ip">Preço inicial do Sim (¢)</label><input id="ip" type="number" min="3" max="97" value="50"></div>
+          </div>
           <div class="form-grid">
             <div><label for="c">Categoria</label><select id="c">${categories.map(c => `<option>${esc(c)}</option>`).join('')}</select></div>
             <div><label for="d">Encerramento</label><input id="d" type="datetime-local" required value="${inAWeek}"></div>
@@ -476,10 +593,10 @@ async function pageAdmin() {
             <div><label for="mf">Taxa maker (%)</label><input id="mf" type="number" step="0.25" min="0" max="20" value="0"></div>
             <div><label for="pl">Limite de posição (contratos)</label><input id="pl" type="number" min="1" value="25000"></div>
           </div>
-          <label>Resultados <span class="muted">(deixe só 1 linha para uma pergunta Sim/Não; várias linhas = vários resultados ou faixas)</span></label>
+          <div id="binFields"><label>Resultados <span class="muted">(deixe só 1 linha para uma pergunta Sim/Não; várias linhas = vários resultados ou faixas)</span></label>
           <div id="outs"></div>
           <button type="button" class="btn btn-ghost" id="addOut">+ Adicionar resultado</button>
-          <label class="check"><input type="checkbox" id="mx" checked> Só um resultado pode ser SIM (exclusivo)</label>
+          <label class="check"><input type="checkbox" id="mx" checked> Só um resultado pode ser SIM (exclusivo)</label></div>
           <label for="desc">Descrição (opcional)</label><textarea id="desc"></textarea>
           <label for="r">Regras de resolução</label><textarea id="r" placeholder="Explique exatamente quando o resultado será SIM."></textarea>
           <button class="btn btn-primary" style="margin-top:14px">Criar evento</button>
@@ -494,9 +611,26 @@ async function pageAdmin() {
             ${m.status === 'open' ? `<button class="btn btn-ghost" data-act="close" data-id="${m.id}">Encerrar</button>
               <button class="btn btn-ghost" data-act="pause" data-v="${m.paused ? 0 : 1}" data-id="${m.id}">${m.paused ? 'Retomar' : 'Pausar'}</button>` : ''}
             <button class="btn btn-ghost" data-act="review" data-v="${m.under_review ? 0 : 1}" data-id="${m.id}">${m.under_review ? 'Tirar de revisão' : 'Em revisão'}</button>
-            <button class="btn btn-yes" data-act="settle" data-out="YES" data-id="${m.id}">Liquidar Sim</button>
-            <button class="btn btn-no" data-act="settle" data-out="NO" data-id="${m.id}">Liquidar Não</button></div>`}</td></tr>`)).join('')}
-        </tbody></table></div></div>`;
+            ${isScalar(m) ? `<input class="sv" type="number" step="any" placeholder="Valor apurado${m.unit ? ' (' + esc(m.unit.trim()) + ')' : ''}" data-sv="${m.id}">
+              <button class="btn btn-primary" data-act="settle" data-scalar="1" data-id="${m.id}">Liquidar</button>`
+            : `<button class="btn btn-yes" data-act="settle" data-out="YES" data-id="${m.id}">Liquidar Sim</button>
+            <button class="btn btn-no" data-act="settle" data-out="NO" data-id="${m.id}">Liquidar Não</button>`}</div>`}</td></tr>`)).join('')}
+        </tbody></table></div></div>
+      <div class="card section"><h2>Usuários</h2>
+        <input id="uq" class="search" type="search" placeholder="Buscar por nome ou e-mail">
+        <div class="table-wrap"><table><thead><tr><th>Nome</th><th>E-mail</th><th class="num">Saldo</th><th>Desde</th><th></th></tr></thead><tbody id="ulist">
+        ${userRows(users)}</tbody></table></div>
+        <div id="resetOut"></div>
+        <p class="small muted">"Link de senha" gera um link de redefinição válido por 1 hora para você enviar à pessoa (WhatsApp, e-mail…). Para envio automático por e-mail, configure RESEND_API_KEY e MAIL_FROM no Railway.</p></div>`;
+    const bindUsers = () => $$('[data-reset]').forEach(b => b.onclick = async () => {
+      try { const { link } = await api(`/admin/users/${b.dataset.reset}/reset-link`, { method: 'POST' });
+        $('#resetOut').innerHTML = `<div class="keybox">Link para <b>${esc(b.dataset.name)}</b> (vale 1 hora, uso único):<br><code>${esc(link)}</code></div>`; }
+      catch (e) { toast(e.message); } });
+    bindUsers();
+    $('#uq').oninput = () => { clearTimeout($('#uq')._t); $('#uq')._t = setTimeout(async () => {
+      $('#ulist').innerHTML = userRows(await api('/admin/users?q=' + encodeURIComponent($('#uq').value))); bindUsers(); }, 250); };
+    const syncKind = () => { const sc = $('#kind').value === 'scalar'; $('#scalarFields').hidden = !sc; $('#binFields').hidden = sc; };
+    $('#kind').onchange = syncKind;
     const outs = $('#outs');
     const addOut = (title = '', price = 50) => {
       const row = document.createElement('div'); row.className = 'outrow';
@@ -510,13 +644,15 @@ async function pageAdmin() {
     $('#newEv').onsubmit = async e => {
       e.preventDefault();
       const rows = $$('.outrow').map(r => ({ title: r.querySelector('.ot').value.trim(), price: +r.querySelector('.op').value })).filter(r => r.title);
-      const single = rows.length <= 1;
+      const scalar = $('#kind').value === 'scalar';
+      const single = scalar || rows.length <= 1;
       try {
         const r = await api('/admin/events', { method: 'POST', body: {
           title: $('#t').value, category: $('#c').value, close_at: new Date($('#d').value).toISOString(),
           source: $('#src').value, recurrence: $('#rec').value, taker_fee_rate: +$('#tf').value / 100, maker_fee_rate: +$('#mf').value / 100,
           position_limit: +$('#pl').value, mutually_exclusive: $('#mx').checked, description: $('#desc').value, rules: $('#r').value,
-          outcomes: single ? [] : rows, initial_price: rows[0]?.price || 50 } });
+          outcomes: single ? [] : rows, initial_price: scalar ? +$('#ip').value : (rows[0]?.price || 50),
+          kind: scalar ? 'scalar' : 'binary', floor_value: $('#fl').value, cap_value: $('#cp').value, unit: $('#un').value } });
         toast('Evento criado!'); location.hash = '#/evento/' + r.id;
       } catch (err) { $('#adminErr').textContent = err.message; }
     };
@@ -524,6 +660,7 @@ async function pageAdmin() {
       let armed = false;
       b.onclick = async () => {
         const id = b.dataset.id, act = b.dataset.act;
+        if (act === 'settle' && b.dataset.scalar && $(`[data-sv="${id}"]`).value === '') { toast('Informe o valor apurado.'); return; }
         if ((act === 'settle' || act === 'close') && !armed) {
           armed = true; const old = b.textContent; b.textContent = 'Confirmar?'; setTimeout(() => { armed = false; b.textContent = old; }, 3000); return;
         }
@@ -531,8 +668,10 @@ async function pageAdmin() {
           if (act === 'close') await api(`/admin/markets/${id}/close`, { method: 'POST' });
           if (act === 'pause') await api(`/admin/markets/${id}/pause`, { method: 'POST', body: { paused: b.dataset.v === '1' } });
           if (act === 'review') await api(`/admin/markets/${id}/review`, { method: 'POST', body: { under_review: b.dataset.v === '1' } });
-          if (act === 'settle') { const r = await api(`/admin/markets/${id}/settle`, { method: 'POST', body: { outcome: b.dataset.out } });
-            toast(`Liquidado. ${r.winners} vencedor(es) receberam ${F(r.paid)} Fichas${r.cascaded ? `; ${r.cascaded} outro(s) resultado(s) liquidado(s) como Não` : ''}.`); }
+          if (act === 'settle') {
+            const body = b.dataset.scalar ? { value: $(`[data-sv="${id}"]`).value } : { outcome: b.dataset.out };
+            const r = await api(`/admin/markets/${id}/settle`, { method: 'POST', body });
+            toast(`Liquidado${b.dataset.scalar ? ` (Sim paga ${r.yesPay}¢)` : ''}. ${r.winners} pessoa(s) receberam ${F(r.paid)} Fichas${r.cascaded ? `; ${r.cascaded} outro(s) resultado(s) liquidado(s) como Não` : ''}.`); }
           await refreshMe(); render();
         } catch (e) { toast(e.message); }
       };
@@ -567,6 +706,10 @@ function pageHelp() {
       <li>Ordens que não executam e cancelamentos não pagam taxa.</li></ul>
     <h2>Eventos, resultados e faixas</h2>
     <p>Um evento pode ter vários resultados (ex.: "Quem será campeão?") ou faixas (ex.: "Dólar entre R$ 5,50 e R$ 5,99"). Cada resultado é um mercado Sim/Não próprio. Em eventos exclusivos, quando um resultado é confirmado como Sim, os outros são liquidados como Não.</p>
+    <h2>Contratos escalares</h2>
+    <p>Alguns mercados pagam de forma <b>proporcional</b> ao valor final, como na Kalshi. Ex.: "Selic no fim de 2027", com piso 8% e teto 16%. Se a Selic fechar em 12%, cada <b>Sim</b> recebe 50¢ e cada <b>Não</b> recebe 50¢. Abaixo do piso, o Sim recebe 0¢; acima do teto, 100¢. O preço do Sim mostra o valor que o mercado espera.</p>
+    <h2>Bônus diário</h2>
+    <p>Todo dia você pode pegar <b>50 Fichas</b> de bônus no botão 🎁 do topo. O bônus não conta como lucro no ranking.</p>
     <h2>Regras e limites</h2>
     <ul><li><b>Limite de posição</b>: cada mercado define o máximo de contratos por pessoa (padrão 25.000).</li>
       <li>Cada mercado tem <b>regras de resolução</b> e uma <b>fonte oficial</b>. O resultado pode ficar <b>em revisão</b> antes da liquidação.</li>
@@ -587,11 +730,13 @@ GET    /api/stream                       eventos em tempo real (SSE)</pre>
 }
 
 // ---------- roteador ----------
+let returnTo = null; // página para voltar depois do login
 async function route() {
   const hash = location.hash.slice(1) || '/';
+  if (!/^\/(entrar|esqueci|redefinir)/.test(hash)) returnTo = '#' + hash;
   const [path, query] = hash.split('?');
   const params = new URLSearchParams(query || '');
-  current = null; if (chart) { chart.destroy(); chart = null; }
+  current = null; if (chart) { chart.destroy(); chart = null; } if (depthChart) { depthChart.destroy(); depthChart = null; }
   $$('[data-nav]').forEach(a => a.classList.toggle('active',
     (a.dataset.nav === 'home' && (path === '/' || path.startsWith('/mercado') || path.startsWith('/evento'))) || path === '/' + a.dataset.nav));
   try {
@@ -604,6 +749,8 @@ async function route() {
     else if (path === '/notificacoes') await pageNotifications();
     else if (path === '/como-funciona') pageHelp();
     else if (path === '/entrar') pageAuth();
+    else if (path === '/esqueci') pageForgot();
+    else if (path === '/redefinir') pageReset(params);
     else if (path === '/admin') await pageAdmin();
     else app.innerHTML = '<div class="empty">Página não encontrada.</div>';
   } catch (e) { app.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
@@ -615,3 +762,6 @@ window.addEventListener('hashchange', route);
   try { categories = await api('/categories'); await refreshMe(); } catch {}
   route(); connectStream();
 })();
+
+// App instalável (PWA)
+if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));

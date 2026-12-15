@@ -169,3 +169,19 @@ code { padding: 2px 6px; } pre { padding: 12px; overflow-x: auto; }
   .market-layout > div { display: contents; }
   .market-layout #head { order: 1; } .market-layout .trade { order: 2; } .market-layout > div > :not(#head) { order: 3; }
 }
+
+/* ---------- v2.1: busca, favoritos, escalares, períodos ---------- */
+.search { margin-bottom: 14px; max-width: 520px; }
+.mcard .cat { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.star { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 18px; line-height: 1; padding: 2px 4px; border-radius: 6px; }
+.star:hover { background: var(--chip); } .star.on { color: #f59e0b; }
+.headrow { display: flex; justify-content: space-between; align-items: center; } .headrow .star { font-size: 14px; font-weight: 600; }
+.scalar-line { display: grid; gap: 2px; } .scalar-line b { font-size: 26px; font-weight: 800; }
+.scalarbox { background: var(--chip); border-radius: 10px; padding: 10px 12px; font-size: 13px; line-height: 1.5; margin-bottom: 12px; }
+.periods { display: flex; gap: 4px; margin-bottom: 8px; }
+.periods button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; font-weight: 700; padding: 5px 10px; border-radius: 8px; cursor: pointer; }
+.periods button.active { background: var(--chip); color: var(--text); }
+.bookview { margin-bottom: 12px; }
+.chart-box.depth { height: 240px; }
+.admin-row .sv { width: 150px; padding: 6px 8px; font-size: 13px; }
+#bonusBtn { font-size: 15px; box-shadow: inset 0 0 0 2px var(--accent); }
