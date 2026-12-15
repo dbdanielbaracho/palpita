@@ -199,3 +199,6 @@ code { padding: 2px 6px; } pre { padding: 12px; overflow-x: auto; }
 .leg { display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: var(--chip); border-radius: 10px; font-size: 14px; }
 .leg .btn { margin-left: auto; }
 @media (max-width: 640px) { .slipbar { bottom: 76px; right: 12px; } }
+
+.xbanner{background:#b45309;color:#fff;padding:8px 14px;text-align:center;font-weight:600}
+.xbanner[hidden]{display:none}

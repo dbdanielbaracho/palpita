@@ -137,11 +137,12 @@ app.post('/api/logout', (req, res) => { res.clearCookie('session'); res.json({ o
 
 app.get('/api/me', wrap(async (req, res) => {
   const u = await currentUser(req);
-  if (!u) return res.json({ user: null });
+  const exchange = await engine.exchangeStatus(pool);
+  if (!u) return res.json({ user: null, exchange });
   const n = await pool.query('SELECT COUNT(*)::int AS n FROM notifications WHERE user_id=$1 AND read=FALSE', [u.id]);
   const r = await pool.query(`SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND status='open'`, [u.id]);
   const bonus = (await pool.query(`SELECT (last_bonus_on IS NULL OR last_bonus_on < (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) AS ok FROM users WHERE id=$1`, [u.id])).rows[0].ok;
-  res.json({ user: { id: u.id, name: u.name, email: u.email, balance: u.balance, reserved: r.rows[0].r, is_admin: u.is_admin, unread: n.rows[0].n, bonus_available: bonus } });
+  res.json({ user: { id: u.id, name: u.name, email: u.email, balance: u.balance, reserved: r.rows[0].r, is_admin: u.is_admin, unread: n.rows[0].n, bonus_available: bonus }, exchange });
 }));
 
 // ---------- bônus diário ----------
@@ -347,34 +348,71 @@ function scheduleBot(marketId) {
   }, 3000));
 }
 
-app.post('/api/orders', auth, wrap(async (req, res) => {
-  const marketId = int(req.body.marketId);
-  let side = req.body.side === 'NO' ? 'NO' : req.body.side === 'YES' ? 'YES' : null;
-  const action = req.body.action === 'SELL' ? 'SELL' : 'BUY';
-  const type = req.body.type === 'market' ? 'market' : 'limit';
-  let price = int(req.body.price);
-  const qty = int(req.body.qty);
+// Coloca uma ordem a partir do corpo da requisição (mesmos campos da API da Kalshi). Usado na ordem única e no lote.
+async function placeFromBody(userId, b) {
+  const marketId = int(b.marketId ?? b.market_id);
+  let side = b.side === 'NO' ? 'NO' : b.side === 'YES' ? 'YES' : null;
+  const action = b.action === 'SELL' ? 'SELL' : 'BUY';
+  const type = b.type === 'market' ? 'market' : 'limit';
+  let price = int(b.price);
+  const qty = int(b.qty);
   if (!side) throw new HttpError(400, 'Escolha Sim ou Não.');
   const result = await tx(async client => {
     if (action === 'SELL') {
       // Vender SIM a p = comprar NÃO a (100 − p). Só pode vender o que tem (e não está comprometido em outras vendas).
-      const pos = (await client.query('SELECT yes_qty, no_qty FROM positions WHERE user_id=$1 AND market_id=$2', [req.user.id, marketId])).rows[0];
+      const pos = (await client.query('SELECT yes_qty, no_qty FROM positions WHERE user_id=$1 AND market_id=$2', [userId, marketId])).rows[0];
       const held = pos ? (side === 'YES' ? pos.yes_qty : pos.no_qty) : 0;
       const committed = (await client.query(
         `SELECT COALESCE(SUM(covered_remaining),0)::int AS c FROM orders WHERE user_id=$1 AND market_id=$2 AND side=$3 AND status='open'`,
-        [req.user.id, marketId, side === 'YES' ? 'NO' : 'YES'])).rows[0].c;
-      if (!qty || (qty > held - committed && !req.body.reduce_only)) throw new HttpError(400, `Você pode vender no máximo ${Math.max(0, held - committed)} contratos de ${side === 'YES' ? 'Sim' : 'Não'}.`);
+        [userId, marketId, side === 'YES' ? 'NO' : 'YES'])).rows[0].c;
+      if (!qty || (qty > held - committed && !b.reduce_only)) throw new HttpError(400, `Você pode vender no máximo ${Math.max(0, held - committed)} contratos de ${side === 'YES' ? 'Sim' : 'Não'}.`);
       side = side === 'YES' ? 'NO' : 'YES';
       if (price != null) price = 100 - price;
     }
-    const b = req.body;
-    return engine.placeOrder(client, { userId: req.user.id, marketId, side, price, qty, type,
+    return engine.placeOrder(client, { userId, marketId, side, price, qty, type,
       tif: b.tif, expiresAt: b.expires_at || null, postOnly: b.post_only, reduceOnly: b.reduce_only,
-      maxCost: b.max_cost, clientOrderId: b.client_order_id, stp: b.stp, cancelOnPause: b.cancel_on_pause });
+      maxCost: b.max_cost, clientOrderId: b.client_order_id, stp: b.stp, cancelOnPause: b.cancel_on_pause,
+      orderGroupId: b.order_group_id });
   });
   broadcast({ type: 'market', id: marketId });
   if (result.filled > 0) scheduleBot(marketId);
-  res.json(result);
+  return result;
+}
+
+app.post('/api/orders', auth, wrap(async (req, res) => res.json(await placeFromBody(req.user.id, req.body))));
+
+// Ordens em lote (como o "batch create orders" da Kalshi): cada ordem tem o próprio resultado; uma que falha não desfaz as outras.
+const BATCH_MAX = 20;
+app.post('/api/orders/batched', auth, wrap(async (req, res) => {
+  const list = req.body.orders;
+  if (!Array.isArray(list) || !list.length) throw new HttpError(400, 'Envie a lista "orders".');
+  if (list.length > BATCH_MAX) throw new HttpError(400, `No máximo ${BATCH_MAX} ordens por lote.`);
+  const out = [];
+  for (const b of list) {
+    try { out.push(await placeFromBody(req.user.id, b || {})); }
+    catch (e) {
+      if (!(e instanceof HttpError) && !(e instanceof engine.TradeError)) throw e;
+      out.push({ error: e.message, client_order_id: b?.client_order_id ?? null });
+    }
+  }
+  res.status(201).json({ orders: out });
+}));
+app.delete('/api/orders/batched', auth, wrap(async (req, res) => {
+  const ids = req.body.ids;
+  if (!Array.isArray(ids) || !ids.length) throw new HttpError(400, 'Envie a lista "ids".');
+  if (ids.length > BATCH_MAX) throw new HttpError(400, `No máximo ${BATCH_MAX} ordens por lote.`);
+  const out = [];
+  for (const raw of ids) {
+    const id = int(raw);
+    try {
+      const o = await tx(client => engine.cancelOrder(client, id, req.user.id));
+      broadcast({ type: 'market', id: o.market_id }); out.push({ order_id: id, ok: true });
+    } catch (e) {
+      if (!(e instanceof HttpError) && !(e instanceof engine.TradeError)) throw e;
+      out.push({ order_id: id, error: e.message });
+    }
+  }
+  res.json({ orders: out });
 }));
 
 app.get('/api/orders', auth, wrap(async (req, res) => {
@@ -563,6 +601,7 @@ app.post('/api/combos/:id/sell-quote', auth, wrap(async (req, res) => {
 app.post('/api/combos/accept', auth, wrap(async (req, res) => {
   const r = await tx(async client => {
     await engine.lock(client);
+    await engine.checkExchange(client);
     const q = (await client.query(`SELECT * FROM combo_quotes WHERE id=$1 AND user_id=$2 FOR UPDATE`, [String(req.body.quoteId || ''), req.user.id])).rows[0];
     if (!q || q.used) throw new HttpError(400, 'Cotação inválida ou já usada.');
     if (new Date(q.expires_at) <= new Date()) throw new HttpError(400, 'A cotação venceu. Peça uma nova.');
@@ -694,6 +733,14 @@ app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
   res.json({ ok: true, id });
 }));
 
+app.get('/api/exchange/status', wrap(async (req, res) => res.json(await engine.exchangeStatus(pool))));
+app.post('/api/admin/exchange/pause', auth, adminOnly, wrap(async (req, res) => {
+  const resume = req.body.resume_at ? new Date(req.body.resume_at) : null;
+  if (resume && isNaN(resume)) throw new HttpError(400, 'Horário de volta inválido.');
+  const r = await tx(client => engine.setExchangePause(client, !!req.body.paused, resume));
+  if (!r.paused && BOT_ENABLED) bot.refreshAll(pool).catch(() => {});
+  broadcast({ type: 'events' }); res.json({ ok: true, ...r, ...(await engine.exchangeStatus(pool)) });
+}));
 app.post('/api/admin/markets/:id/close', auth, adminOnly, wrap(async (req, res) => {
   const id = int(req.params.id);
   const ok = await tx(client => engine.closeMarket(client, id));
@@ -800,7 +847,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v3.1 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v3.2 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

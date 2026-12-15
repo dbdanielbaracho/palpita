@@ -32,7 +32,7 @@ function addLeg(leg) {
 }
 const TIF_LBL = { gtc: 'Até cancelar', ioc: 'Imediata ou cancela', fok: 'Tudo ou nada' };
 const REASON_LBL = { user: 'cancelada por você', expired: 'venceu', self_trade: 'autonegociação', ioc: 'resto cancelado (imediata)', fok: 'tudo ou nada',
-  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração', bot_refresh: 'renovação do formador' };
+  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração', bot_refresh: 'renovação do formador', exchange_paused: 'pausa geral', order_group: 'limite do grupo de ordens', market_voided: 'mercado anulado' };
 
 async function toggleWatch(eventId, on) {
   if (!me) { location.hash = '#/entrar'; return; }
@@ -60,8 +60,14 @@ function applyTheme(t) { document.documentElement.dataset.theme = t; try { local
 $('#themeBtn').onclick = () => { applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); current?.refresh?.(); };
 
 // ---------- sessão ----------
+let exchange = { trading_active: true };
 async function refreshMe() {
-  me = (await api('/me')).user;
+  const r = await api('/me'); me = r.user; exchange = r.exchange || exchange;
+  let ban = $('#exchangeBanner');
+  if (!ban) { ban = document.createElement('div'); ban.id = 'exchangeBanner'; ban.className = 'xbanner'; document.body.prepend(ban); }
+  ban.hidden = exchange.trading_active !== false;
+  ban.textContent = exchange.trading_active === false
+    ? `Negociação pausada em toda a plataforma.${exchange.exchange_estimated_resume_time ? ' Volta prevista: ' + new Date(exchange.exchange_estimated_resume_time).toLocaleString('pt-BR') + '.' : ''} Você ainda pode cancelar ordens.` : '';
   document.body.classList.toggle('logged', !!me);
   document.body.classList.toggle('admin', !!me?.is_admin);
   $('#balance').textContent = me ? `${F(me.balance)} Fichas` : '';
@@ -698,6 +704,11 @@ async function pageAdmin() {
         <div class="card stat"><div class="lbl">Taxas arrecadadas</div><div class="val">${F(stats.fees)}</div></div>
         <div class="card stat"><div class="lbl">Ordens abertas</div><div class="val">${nf(stats.openOrders, 0)}</div></div>
       </div>
+      <div class="card"><h2>Pausa geral da negociação</h2>
+        <p class="muted">${exchange.trading_active === false ? 'A negociação está <b>pausada</b> em toda a plataforma.' : 'A negociação está ativa.'} Pausar cancela as ordens marcadas para cancelar na pausa e bloqueia novas ordens em todos os mercados.</p>
+        <div class="form-grid"><div><label for="xres">Volta prevista (opcional)</label><input id="xres" type="datetime-local"></div></div>
+        <button class="btn" id="xToggle">${exchange.trading_active === false ? 'Retomar negociação' : 'Pausar toda a negociação'}</button>
+      </div>
       <div class="card"><h2>Novo evento</h2>
         <form id="newEv">
           <label for="kind">Tipo</label><select id="kind"><option value="binary">Sim/Não ou vários resultados/faixas</option><option value="scalar">Escalar (paga proporcional ao valor final)</option></select>
@@ -765,6 +776,16 @@ async function pageAdmin() {
       outs.appendChild(row);
     };
     addOut(); $('#addOut').onclick = () => addOut();
+    $('#xToggle').onclick = async () => {
+      const paused = exchange.trading_active !== false;
+      if (paused && !confirm('Pausar toda a negociação da plataforma?')) return;
+      try {
+        const v = $('#xres').value;
+        const r = await api('/admin/exchange/pause', { method: 'POST', body: { paused, resume_at: paused && v ? new Date(v).toISOString() : null } });
+        toast(paused ? `Negociação pausada. ${r.cancelled} ordens canceladas.` : 'Negociação retomada.');
+        await refreshMe(); render();
+      } catch (err) { toast(err.message); }
+    };
     $('#newEv').onsubmit = async e => {
       e.preventDefault();
       const rows = $$('.outrow').map(r => ({ title: r.querySelector('.ot').value.trim(), price: +r.querySelector('.op').value })).filter(r => r.title);

@@ -31,6 +31,7 @@ async function refreshMarket(pool, marketId, id) {
   try {
     await client.query('BEGIN');
     await engine.lock(client);
+    if (!(await engine.exchangeStatus(client)).trading_active) { await client.query('ROLLBACK'); return; }
     const m = (await client.query('SELECT * FROM markets WHERE id=$1', [marketId])).rows[0];
     if (!m || m.status !== 'open' || m.paused || m.under_review || new Date(m.close_at) <= new Date()) { await client.query('ROLLBACK'); return; }
     // Cancela as ofertas antigas do robô neste mercado (com motivo registrado, como toda ordem cancelada)
@@ -62,7 +63,7 @@ async function refreshMarket(pool, marketId, id) {
 
 async function refreshAll(pool) {
   const id = await botId(pool);
-  if (!id) return;
+  if (!id || !(await engine.exchangeStatus(pool)).trading_active) return;
   const { rows } = await pool.query(`SELECT id FROM markets WHERE status='open' AND paused=FALSE AND under_review=FALSE AND close_at > NOW()`);
   for (const r of rows) await refreshMarket(pool, r.id, id);
 }

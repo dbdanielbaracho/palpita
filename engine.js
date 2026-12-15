@@ -43,6 +43,29 @@ function tradable(m) {
 // para nunca ser cancelada por falta de saldo na hora de executar.
 function makerFeeReserve(rate, qty, price) { return rate && qty > 0 ? Math.ceil(rate * qty * price * (100 - price) / 100 - 1e-9) : 0; }
 
+// Pausa geral da bolsa (como o "trading_active" da Kalshi): ninguém coloca nem altera ordens; cancelar continua liberado.
+async function exchangeStatus(db) {
+  const rows = (await db.query(`SELECT key, value FROM meta WHERE key IN ('trading_paused','trading_resume_at')`)).rows;
+  const kv = Object.fromEntries(rows.map(r => [r.key, r.value]));
+  const paused = kv.trading_paused === 'true';
+  return { exchange_active: true, trading_active: !paused, exchange_estimated_resume_time: paused ? (kv.trading_resume_at || null) : null };
+}
+async function checkExchange(client) {
+  if (!(await exchangeStatus(client)).trading_active) throw new TradeError('A negociação está pausada em toda a plataforma (manutenção). Você ainda pode cancelar ordens.');
+}
+async function setExchangePause(client, paused, resumeAt = null) {
+  await lock(client);
+  await client.query(`INSERT INTO meta (key, value) VALUES ('trading_paused', $1) ON CONFLICT (key) DO UPDATE SET value=$1`, [paused ? 'true' : 'false']);
+  await client.query(`INSERT INTO meta (key, value) VALUES ('trading_resume_at', $1) ON CONFLICT (key) DO UPDATE SET value=$1`, [paused && resumeAt ? new Date(resumeAt).toISOString() : '']);
+  let cancelled = 0;
+  if (paused) {   // como na Kalshi: só as ordens marcadas "cancelar ao pausar" são canceladas
+    const { rows } = await client.query(`SELECT * FROM orders WHERE status='open' AND cancel_on_pause=TRUE`);
+    for (const o of rows) await cancelOrderRow(client, o, 'exchange_paused');
+    cancelled = rows.length;
+  }
+  return { paused, cancelled };
+}
+
 async function getPosition(client, userId, marketId) {
   const { rows } = await client.query('SELECT * FROM positions WHERE user_id=$1 AND market_id=$2', [userId, marketId]);
   return rows[0] || { yes_qty: 0, no_qty: 0, yes_cost: 0, no_cost: 0, realized: 0, fees_paid: 0 };
@@ -175,6 +198,7 @@ async function placeOrder(client, p) {
   if (postOnly && (type !== 'limit' || tif !== 'gtc')) throw new TradeError('"Só maker" só vale para ordem limitada "até cancelar".');
   if (reduceOnly && tif !== 'ioc') throw new TradeError('"Só reduzir" só pode ser usado com "imediata ou cancela" (ou a mercado).');
 
+  await checkExchange(client);
   const m = await getMarket(client, p.marketId);
   const why = tradable(m); if (why) throw new TradeError(why);
   const user = (await client.query('SELECT id, balance, is_bot FROM users WHERE id=$1', [p.userId])).rows[0];
@@ -344,6 +368,7 @@ async function amendOrder(client, orderId, userId, { price, qty }) {
   const o = (await client.query('SELECT * FROM orders WHERE id=$1', [orderId])).rows[0];
   if (!o || o.user_id !== userId) throw new TradeError('Ordem não encontrada.', 404);
   if (o.status !== 'open') throw new TradeError('Esta ordem não está aberta.');
+  await checkExchange(client);
   const newPrice = price === undefined || price === null || price === '' ? o.price : Number(price);
   const newQty = qty === undefined || qty === null || qty === '' ? o.remaining : Number(qty);
   if (!Number.isInteger(newQty) || newQty < 1) throw new TradeError('Quantidade inválida.');
@@ -517,4 +542,4 @@ async function quote(db, { userId, marketId, side, price, qty, type }) {
     total: cost + fees + restingCollateral, payoutIfWin: (filled + resting) * 100 };
 }
 
-module.exports = { makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };
+module.exports = { exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };

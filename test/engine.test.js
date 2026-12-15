@@ -433,3 +433,38 @@ test('robô formador: o preço justo anda devagar com pouco volume', () => {
   assert.equal(nextFair(50, null, 0), 50);  // sem negócios, não muda
   assert.equal(nextFair(94, 99, 500), 95);  // limitado entre 5¢ e 95¢
 });
+
+test('pausa geral: cancela ordens marcadas, bloqueia novas ordens em todo mercado e deixa cancelar', async () => {
+  const m1 = await freshMarket('Pausa geral um v32?'), m2 = await freshMarket('Pausa geral dois v32?');
+  const keep = await B('/orders', 'POST', { marketId: m1, side: 'YES', action: 'BUY', type: 'limit', price: 30, qty: 2 });
+  const gone = await B('/orders', 'POST', { marketId: m2, side: 'YES', action: 'BUY', type: 'limit', price: 30, qty: 2, cancel_on_pause: true });
+  const p = await A('/admin/exchange/pause', 'POST', { paused: true, resume_at: new Date(Date.now() + 36e5).toISOString() });
+  assert.equal(p.trading_active, false); assert.ok(p.exchange_estimated_resume_time);
+  const st = await B('/exchange/status');
+  assert.equal(st.exchange_active, true); assert.equal(st.trading_active, false);
+  const r = await B('/orders', 'POST', { marketId: m1, side: 'YES', action: 'BUY', type: 'limit', price: 30, qty: 1 });
+  assert.equal(r.status, 400); assert.match(r.error, /pausada em toda a plataforma/);
+  const rows = async st => { const d = (await B('/orders?status=' + st))._data; return Array.isArray(d) ? d : d.orders; };
+  const g = (await rows('cancelled')).find(o => o.id === gone.orderId);
+  assert.equal(g.cancel_reason, 'exchange_paused');
+  assert.ok((await rows('open')).find(o => o.id === keep.orderId));
+  assert.equal((await B(`/orders/${keep.orderId}`, 'DELETE')).ok, true); // cancelar continua permitido
+  await A('/admin/exchange/pause', 'POST', { paused: false });
+  assert.equal((await B('/exchange/status')).trading_active, true);
+  assert.ok((await B('/orders', 'POST', { marketId: m1, side: 'YES', action: 'BUY', type: 'limit', price: 30, qty: 1 })).orderId);
+});
+
+test('ordens em lote: cada ordem tem seu resultado e uma falha não desfaz as outras', async () => {
+  const m = await freshMarket('Lote v32?');
+  const r = await B('/orders/batched', 'POST', { orders: [
+    { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 20, qty: 1, client_order_id: 'lote-a' },
+    { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 150, qty: 1, client_order_id: 'lote-b' },
+    { marketId: m, side: 'NO', action: 'BUY', type: 'limit', price: 30, qty: 2 },
+  ] });
+  assert.equal(r._data.orders.length, 3);
+  assert.ok(r._data.orders[0].orderId); assert.ok(r._data.orders[1].error); assert.ok(r._data.orders[2].orderId);
+  assert.equal(r._data.orders[1].client_order_id, 'lote-b');
+  const c = await B('/orders/batched', 'DELETE', { ids: [r._data.orders[0].orderId, r._data.orders[2].orderId, 999999] });
+  assert.equal(c._data.orders[0].ok, true); assert.equal(c._data.orders[1].ok, true); assert.ok(c._data.orders[2].error);
+  assert.equal((await B('/orders/batched', 'POST', { orders: Array(21).fill({}) })).status, 400);
+});

@@ -1,6 +1,6 @@
 // Service worker do Palpita: deixa o app instalável e abre a "casca" mesmo com internet instável.
 // Dados (/api) sempre vêm da rede; arquivos do site usam rede primeiro e caem no cache se estiver offline.
-const CACHE = 'palpita-v3.1';
+const CACHE = 'palpita-v3.2';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/vendor/chart.js', '/manifest.webmanifest', '/icons/icon-192.png'];
 
 self.addEventListener('install', e => {

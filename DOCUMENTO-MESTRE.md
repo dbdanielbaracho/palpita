@@ -11,7 +11,7 @@
 |---|---|
 | **Nome** | Palpita (nome provisório) |
 | **O que é** | Plataforma de mercados de previsão que reproduz a **lógica de negócio da Kalshi** (livro de ofertas, ordens, taxas, eventos, liquidação), com marca e visual próprios |
-| **Versão atual** | **3.1** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
+| **Versão atual** | **3.2** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
 | **Moeda** | Somente **Fichas virtuais**: não podem ser compradas nem trocadas por dinheiro ou prêmios |
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (**público** hoje; tornar privado é decisão do dono, nas configurações do repositório no GitHub) |
@@ -101,6 +101,7 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 - **Limite de posição = perda máxima** (definição do livro de regras da Kalshi): padrão de **25.000 Fichas** por pessoa e por mercado, configurável. Conta o custo das posições + as garantias de ordens abertas + a nova ordem. Na ordem a mercado, conta o custo real de cada execução no preço do maker (não 99¢ por contrato), e a parte coberta por posição não conta.
 - **Estados do mercado** (ciclo de vida da Kalshi: ativo → encerrado → determinado → liquidado): `aberto` → `encerrado` → `liquidado`. **Só se liquida depois de encerrar**: o admin encerra (ou o horário encerra) e só então define o resultado.
 - **Pausado:** negociação suspensa; só as ordens marcadas "cancelar ao pausar" são canceladas, as outras esperam (como na Kalshi).
+- **Pausa geral (v3.2):** o admin pode pausar a negociação de toda a plataforma de uma vez, com horário previsto de volta. Vale a mesma regra: só as ordens marcadas "cancelar ao pausar" são canceladas; ninguém coloca nem altera ordens, mas cancelar continua permitido. O status fica em `/api/exchange/status`, com os mesmos campos da Kalshi.
 - **Em revisão:** resultado sendo verificado; **novas ordens e alterações ficam bloqueadas** até sair da revisão.
 - **Evento exclusivo:** só um resultado pode ser liquidado como Sim; um segundo Sim é recusado.
 - **Ordens com vencimento** são canceladas pelo agendador a cada 30 s e também na hora de casar.
@@ -168,10 +169,10 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 | Etapa **determinado** com prazo antes de liquidar, **contestação** e **correção** do resultado | O admin encerra e liquida direto; não há contestação nem correção |
 | Mercado **anulado** (devolve o dinheiro de todos) | Não existe |
 | **Grupos de ordens** (limite de contratos para um conjunto de ordens) | Não existe |
-| **Ordens em lote** (várias ordens em uma chamada da API) | Uma ordem por chamada |
+| **Ordens em lote** (várias ordens em uma chamada da API) | **Feito na v3.2** (até 20 por chamada, cada uma com seu resultado) |
 | **Limites de liquidação** e mercados com faixas criadas sob demanda | Faixas são criadas pelo admin |
 | Vários formadores cotando o mesmo combo (RFQ aberto) | Um formador automático |
-| **Pausa geral da bolsa** (manutenção) | Só pausa por mercado |
+| **Pausa geral da bolsa** (manutenção) | **Feito na v3.2** (com horário previsto de volta) |
 | Frações de contrato e décimos de centavo | Contratos inteiros, 1¢ |
 
 **Não copiado:** dinheiro real, depósitos e saques, verificação de identidade (KYC) e câmara de compensação regulada. Tudo isso só existe com dinheiro real e autorização legal.
@@ -295,6 +296,9 @@ palpita/
 | POST | `/api/combos/:id/sell-quote` | cotação de recompra |
 | POST | `/api/combos/accept` | aceitar cotação `{quoteId}` |
 | GET | `/api/combos` | combos do usuário com valor atual |
+| POST/DELETE | `/api/orders/batched` | ordens em lote: `{orders:[...]}` cria até 20 (resposta 201 com uma entrada por ordem, com `error` se falhou); `{ids:[...]}` cancela até 20 |
+| GET | `/api/exchange/status` | `exchange_active`, `trading_active`, `exchange_estimated_resume_time` (como a Kalshi) |
+| POST | `/api/admin/exchange/pause` | (admin) pausa geral `{paused, resume_at}` |
 | POST | `/api/admin/interest/run` | (admin) processar o rendimento de um dia `{day: AAAA-MM-DD}` (seguro repetir) |
 
 ### Segurança
@@ -342,6 +346,9 @@ palpita/
 ---
 
 ## 7. Testes realizados
+
+### v3.2 (15/12/2026): 44 testes automáticos, todos passando
+Novos: pausa geral (cancela só as ordens marcadas, bloqueia novas, deixa cancelar, volta ao normal) e ordens em lote (uma falha não desfaz as outras; cancelamento em lote; limite de 20).
 
 ### v3.1 (15/12/2026): 42 testes automáticos, todos passando
 Os 37 da v3.0 (ajustados para encerrar o mercado antes de liquidar) e mais 5:
@@ -431,6 +438,7 @@ Concluído na v3.1: ~~liquidar só depois de encerrar~~, ~~revisão bloqueia neg
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 | 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
+| 15/12/2026 | **3.2** | **Pausa geral e ordens em lote, como na Kalshi:** o admin pausa a negociação de toda a plataforma (cancela as ordens marcadas "cancelar ao pausar", bloqueia novas ordens, alterações, combos e o robô; cancelar continua livre; aviso no topo do site com o horário previsto de volta). Ordens em lote: até 20 ordens ou cancelamentos por chamada, cada um com seu resultado. 44 testes. |
 | 15/12/2026 | **3.1** | **Revisão das regras contra a Kalshi:** só liquida depois de encerrar; evento exclusivo recusa um segundo Sim; resultado em revisão bloqueia ordens; ordem no livro trava a taxa máxima de maker; limite de perda conta o custo real das ordens a mercado; formador de mercado com preço médio da última hora, passo máximo de 1¢ ou 3¢ e limite de estoque; limite de perda em combos; motivo nas ordens renovadas pelo robô; botões de liquidar só em mercado encerrado; documento corrigido (repositório público, testes, esquema, histórico) e lista do que a Kalshi tem e o Palpita não. Migração v4→v5 sem perda de dados. |
 
 ---
