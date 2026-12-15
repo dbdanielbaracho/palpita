@@ -41,7 +41,7 @@ async function refreshMarket(pool, marketId, id) {
       await client.query(`UPDATE orders SET status='cancelled', reserved=0, cancel_reason='bot_refresh', updated_at=NOW() WHERE id=$1`, [o.id]);
     }
     const w = (await client.query(
-      `SELECT COALESCE(SUM(yes_price::bigint * qty),0)::float AS s, COALESCE(SUM(qty),0)::int AS v FROM trades
+      `SELECT COALESCE(SUM(yes_price * qty),0)::float8 AS s, COALESCE(SUM(qty),0)::float8 AS v FROM trades
        WHERE market_id=$1 AND created_at > NOW() - make_interval(mins => $2)`, [marketId, WINDOW_MIN])).rows[0];
     const prev = Math.min(95, Math.max(5, m.bot_fair ?? m.last_price ?? m.initial_price));
     const fair = nextFair(prev, w.v > 0 ? w.s / w.v : null, w.v);

@@ -9,11 +9,14 @@
 // - Colateral total: o custo máximo de uma ordem limitada fica travado até ela executar ou ser cancelada.
 // - Taxa: arredondar_para_cima(taxa × contratos × P × (1 − P)), com P em reais/dólares, cobrada só na execução.
 //   Taker: 7% por padrão. Maker: 0% por padrão (alguns mercados da Kalshi cobram 1,75%).
-// Todos os valores em CENTAVOS de Ficha.
+// Todos os valores em CENTAVOS de Ficha. Desde a v4.2: quantidade com até 2 casas (0,01 contrato) e preço com até
+// 1 casa (0,1¢), conforme a estrutura de preço de cada mercado (ver units.js), como na Kalshi.
 
 class TradeError extends Error { constructor(msg, status = 400) { super(msg); this.status = status; } }
 
 const settings = require('./settings');
+const U = require('./units');
+const { q2, p1, comp, milli, costUp, costDown } = U;
 const ENGINE_LOCK = 4242; // serializa operações de negociação (consistência total)
 
 function fee(rate, qty, price) {
@@ -50,7 +53,7 @@ function makerFeeReserve(rate, qty, price) { return rate && qty > 0 ? Math.ceil(
 // todas as ordens abertas dele são canceladas e novas ordens são recusadas até o grupo ser reiniciado.
 const GROUP_WINDOW_SECONDS = 15;
 async function groupRollingQty(client, groupId) {
-  return (await client.query(`SELECT COALESCE(SUM(qty),0)::int AS n FROM order_group_fills
+  return (await client.query(`SELECT COALESCE(SUM(qty),0)::float8 AS n FROM order_group_fills
     WHERE group_id=$1 AND created_at > now() - interval '${GROUP_WINDOW_SECONDS} seconds'`, [groupId])).rows[0].n;
 }
 async function groupOverLimit(client, groupId) {
@@ -64,9 +67,8 @@ async function triggerOrderGroup(client, groupId) {
   return open.length;
 }
 function checkGroupLimit(n) {
-  n = Number(n);
-  if (!Number.isInteger(n) || n < 1 || n > 1000000) throw new TradeError('Limite do grupo inválido: de 1 a 1.000.000 contratos.');
-  return n;
+  if (!U.isQty(n) || Number(n) < 1) throw new TradeError('Limite do grupo inválido: de 1 a 1.000.000 contratos (até 2 casas decimais).');
+  return q2(n);
 }
 async function getGroup(client, groupId, userId) {
   const g = (await client.query('SELECT * FROM order_groups WHERE id=$1 AND user_id=$2', [groupId, userId])).rows[0];
@@ -148,32 +150,47 @@ async function applySide(client, order, qty, price, feeCents, floor = 0) {
   const pos = await getPosition(client, order.user_id, order.market_id);
   const side = order.side;
   const oppQty = side === 'YES' ? pos.no_qty : pos.yes_qty;
-  const netted = Math.min(qty, oppQty);
+  const netted = q2(Math.min(qty, oppQty));
 
   // Uso planejado da cobertura e da reserva
-  const coveredUse = Math.min(qty, order.covered_remaining);
-  const uncovered = qty - coveredUse;
-  // A reserva cobre o preço da parte descoberta e a taxa de maker (ver makerFeeReserve)
-  const adj = side === 'YES' ? floor : 0, cp = price - adj, pair = 100 - floor;
-  const fromReserve = Math.min(order.reserved, uncovered * (order.price - adj) + feeCents);
+  const coveredUse = q2(Math.min(qty, order.covered_remaining));
+  const uncovered = q2(qty - coveredUse);
+  // A reserva cobre o preço da parte descoberta e a taxa de maker (ver makerFeeReserve). Em execuções parciais
+  // sai da reserva o valor arredondado para baixo; a última parte descoberta leva o que sobrou da reserva.
+  const adj = side === 'YES' ? floor : 0, cp = p1(price - adj), pair = p1(100 - floor);
+  const lastUncovered = uncovered > 0 && uncovered >= q2(order.remaining - order.covered_remaining);
+  const fromReserve = Math.min(order.reserved, lastUncovered ? order.reserved : costDown(uncovered, p1(order.price - adj)) + feeCents);
 
-  const delta = fromReserve - qty * cp - feeCents + pair * netted;
+  // Arredondamento como na Kalshi (contas comuns, saldo em centavos): o valor exato do negócio, em milésimos de
+  // centavo, é arredondado para baixo; a sobra entra no acumulador da ordem e volta como 1¢ quando soma 1¢.
+  const exact = milli(netted, pair) - milli(qty, cp);
+  const change = Math.floor(exact / 1000);
+  let acc = (order.rounding_acc || 0) + (exact - change * 1000);
+  const rebate = Math.floor(acc / 1000); acc -= rebate * 1000;
+  const delta = fromReserve - feeCents + change + rebate;
   // Verifica saldo: libera a reserva usada e cobra o custo; o netting devolve 100¢ por par.
   if (!(await moveBalance(client, order.user_id, delta))) return false;
 
-  order.covered_remaining -= coveredUse;
+  order.covered_remaining = q2(order.covered_remaining - coveredUse);
   order.reserved -= fromReserve;
+  order.rounding_acc = acc;
 
   // Posição
   let { yes_qty, no_qty, yes_cost, no_cost, realized, fees_paid } = pos;
+  yes_qty = Number(yes_qty); no_qty = Number(no_qty); yes_cost = Number(yes_cost); no_cost = Number(no_cost);
+  realized = Number(realized); fees_paid = Number(fees_paid);
+  const rest = q2(qty - netted);
+  // sem compensação, o custo da posição é o que a pessoa de fato pagou (com o arredondamento e a devolução)
+  const restCost = netted > 0 ? Math.round(milli(rest, cp) / 1000) : -(change + rebate);
+  let portion = 0;
   if (netted > 0) {
     const oCost = side === 'YES' ? no_cost : yes_cost;
-    const portion = Math.round(oCost * netted / oppQty);
-    realized += pair * netted - portion - netted * cp;
-    if (side === 'YES') { no_qty -= netted; no_cost -= portion; } else { yes_qty -= netted; yes_cost -= portion; }
+    portion = netted >= oppQty ? oCost : Math.round(oCost * netted / oppQty);
+    if (side === 'YES') { no_qty = q2(no_qty - netted); no_cost -= portion; } else { yes_qty = q2(yes_qty - netted); yes_cost -= portion; }
   }
-  const rest = qty - netted;
-  if (side === 'YES') { yes_qty += rest; yes_cost += rest * cp; } else { no_qty += rest; no_cost += rest * cp; }
+  // Resultado realizado = dinheiro que entrou/saiu (sem taxa) + custo da posição nova − custo da posição fechada
+  realized += change + rebate + restCost - portion;
+  if (side === 'YES') { yes_qty = q2(yes_qty + rest); yes_cost += restCost; } else { no_qty = q2(no_qty + rest); no_cost += restCost; }
   realized -= feeCents; fees_paid += feeCents;
 
   await client.query(
@@ -187,8 +204,8 @@ async function applySide(client, order, qty, price, feeCents, floor = 0) {
 async function saveOrder(client, o) {
   await client.query(
     `UPDATE orders SET remaining=$2, covered_remaining=$3, reserved=$4, status=$5, fee_exact=$6, fee_charged=$7,
-       cancel_reason=$8, qty=$9, updated_at=NOW() WHERE id=$1`,
-    [o.id, o.remaining, o.covered_remaining, o.reserved, o.status, o.fee_exact || 0, o.fee_charged || 0, o.cancel_reason || null, o.qty]);
+       cancel_reason=$8, qty=$9, rounding_acc=$10, updated_at=NOW() WHERE id=$1`,
+    [o.id, o.remaining, o.covered_remaining, o.reserved, o.status, o.fee_exact || 0, o.fee_charged || 0, o.cancel_reason || null, o.qty, o.rounding_acc || 0]);
 }
 
 async function cancelOrderRow(client, o, reason = 'user') {
@@ -211,16 +228,16 @@ async function freeOpposite(client, userId, marketId, side) {
   const pos = await getPosition(client, userId, marketId);
   const opp = side === 'YES' ? pos.no_qty : pos.yes_qty;
   const r = await client.query(
-    `SELECT COALESCE(SUM(covered_remaining),0)::int AS c FROM orders WHERE user_id=$1 AND market_id=$2 AND side=$3 AND status='open'`,
+    `SELECT COALESCE(SUM(covered_remaining),0)::float8 AS c FROM orders WHERE user_id=$1 AND market_id=$2 AND side=$3 AND status='open'`,
     [userId, marketId, side]);
-  return { pos, free: Math.max(0, opp - r.rows[0].c) };
+  return { pos, free: Math.max(0, q2(opp - r.rows[0].c)) };
 }
 
 const expired = o => o.expires_at && new Date(o.expires_at) <= new Date();
 
 /**
  * Coloca uma ordem (dentro de uma transação já aberta). Opções iguais às da API da Kalshi:
- *  type: 'limit' | 'market'           (a mercado = limite em 99¢ com 'ioc')
+ *  type: 'limit' | 'market'           (a mercado = limite no maior preço da grade, 99¢ ou 99,9¢, com 'ioc')
  *  tif: 'gtc' | 'ioc' | 'fok'         (até cancelar | executa o possível e cancela o resto | tudo ou nada)
  *  expiresAt                          (só com 'gtc': a ordem vence sozinha nessa hora)
  *  postOnly                           (só maker: recusada se fosse executar na hora)
@@ -235,7 +252,7 @@ async function placeOrder(client, p) {
   const side = p.side === 'NO' ? 'NO' : p.side === 'YES' ? 'YES' : null;
   const type = p.type === 'market' ? 'market' : 'limit';
   const qty = Number(p.qty);
-  let price = type === 'market' ? 99 : Number(p.price);
+  let price = Number(p.price);
   let tif = ['gtc', 'ioc', 'fok'].includes(p.tif) ? p.tif : (type === 'market' ? 'ioc' : 'gtc');
   if (type === 'market' && tif === 'gtc') tif = 'ioc';
   const maxCost = p.maxCost !== undefined && p.maxCost !== null && p.maxCost !== '' ? Number(p.maxCost) : null;
@@ -246,8 +263,7 @@ async function placeOrder(client, p) {
   const clientOrderId = p.clientOrderId ? String(p.clientOrderId).slice(0, 100) : null;
 
   if (!side) throw new TradeError('Escolha Sim ou Não.');
-  if (!Number.isInteger(qty) || qty < 1 || qty > 1000000) throw new TradeError('Quantidade inválida (número inteiro de contratos).');
-  if (!Number.isInteger(price) || price < 1 || price > 99) throw new TradeError('Preço inválido: use de 1¢ a 99¢.');
+  if (!U.isQty(qty)) throw new TradeError('Quantidade inválida: de 0,01 a 1.000.000 contratos, com até 2 casas decimais.');
   if (maxCost !== null && (!Number.isInteger(maxCost) || maxCost < 1)) throw new TradeError('Custo máximo inválido.');
   if (expiresAt) {
     if (isNaN(expiresAt)) throw new TradeError('Data de vencimento inválida.');
@@ -260,12 +276,18 @@ async function placeOrder(client, p) {
   await checkExchange(client);
   const m = await getMarket(client, p.marketId);
   const why = tradable(m); if (why) throw new TradeError(why);
+  // Frações de contrato e grade de preço do mercado (como na Kalshi)
+  const structure = U.structureOf(m);
+  if (m.fractional === false && !U.isQty(qty, false)) throw new TradeError('Este mercado só aceita contratos inteiros.');
+  if (type === 'market') price = U.maxPrice(structure);
+  else if (!U.isPrice(price, structure)) throw new TradeError(U.priceError(structure));
+  price = p1(price);
   // Piso de liquidação (como na Kalshi): Sim acima do piso; Não abaixo de 100 − piso; quem compra Sim paga preço − piso
   const floor = floorOf(m);
-  if (type === 'market' && side === 'NO') price = Math.min(price, 99 - floor);
+  if (type === 'market' && side === 'NO') price = Math.min(price, p1(U.maxPrice(structure) - floor));
   if (floor && side === 'YES' && price <= floor) throw new TradeError(`Este mercado tem piso de ${floor}¢: o preço do Sim precisa ser maior que ${floor}¢.`);
   if (floor && side === 'NO' && price >= 100 - floor) throw new TradeError(`Este mercado tem piso de ${floor}¢: o preço do Não precisa ser menor que ${100 - floor}¢.`);
-  const eff = pr => side === 'YES' ? pr - floor : pr;
+  const eff = pr => side === 'YES' ? p1(pr - floor) : pr;
   const user = (await client.query('SELECT id, balance, is_bot FROM users WHERE id=$1', [p.userId])).rows[0];
   const groupId = p.orderGroupId != null && p.orderGroupId !== '' ? Number(p.orderGroupId) : null;
   if (groupId !== null) {
@@ -279,17 +301,17 @@ async function placeOrder(client, p) {
   }
 
   const { pos, free } = await freeOpposite(client, p.userId, m.id, side);
-  let wanted = qty;
+  let wanted = q2(qty);
   if (reduceOnly) {
-    wanted = Math.min(qty, free);
-    if (wanted < 1) throw new TradeError('"Só reduzir": você não tem posição do lado oposto para reduzir.');
+    wanted = q2(Math.min(qty, free));
+    if (wanted < 0.01) throw new TradeError('"Só reduzir": você não tem posição do lado oposto para reduzir.');
   }
-  const covered = Math.min(wanted, free);
+  const covered = q2(Math.min(wanted, free));
 
   // Livro do lado oposto que cruza com esta ordem (melhor preço primeiro; mesmo preço, mais antiga primeiro)
   const book = (await client.query(
     `SELECT * FROM orders WHERE market_id=$1 AND side=$2 AND status='open' AND price >= $3 ORDER BY price DESC, id ASC`,
-    [m.id, other(side), 100 - price])).rows;
+    [m.id, other(side), comp(price)])).rows;
   const live = book.filter(o => !expired(o));
 
   // Limite de posição = PERDA MÁXIMA em Fichas (regra da Kalshi), contando posição + garantias de ordens abertas.
@@ -298,21 +320,21 @@ async function placeOrder(client, p) {
   if (!user.is_bot) {
     const resv = (await client.query(
       `SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND market_id=$2 AND status='open'`, [p.userId, m.id])).rows[0].r;
-    let skip = covered, need = wanted - covered, newCost = 0;
+    let skip = covered, need = q2(wanted - covered), newCost = 0;
     for (const mk of live) {
       if (need <= 0) break;
       if (mk.user_id === p.userId) { if (stp === 'maker') continue; break; }
-      let q = mk.remaining; const s = Math.min(skip, q); skip -= s; q -= s;
-      const u = Math.min(need, q); newCost += u * eff(100 - mk.price); need -= u;
+      let q = mk.remaining; const s = Math.min(skip, q); skip = q2(skip - s); q = q2(q - s);
+      const u = Math.min(need, q); newCost += costUp(u, eff(comp(mk.price))); need = q2(need - u);
     }
-    if (tif === 'gtc') newCost += need * eff(price);
-    const exposure = pos.yes_cost + pos.no_cost + resv + newCost;
+    if (tif === 'gtc') newCost += costUp(need, eff(price));
+    const exposure = Number(pos.yes_cost) + Number(pos.no_cost) + resv + newCost;
     if (exposure > m.max_loss_limit)
       throw new TradeError(`Limite de posição deste mercado: perda máxima de ${(m.max_loss_limit / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2 })} Fichas.`);
   }
 
   if (type === 'limit' && tif === 'gtc') {
-    const needGtc = (wanted - covered) * eff(price) + makerFeeReserve(m.maker_fee_rate, wanted, price);
+    const needGtc = costUp(q2(wanted - covered), eff(price)) + makerFeeReserve(m.maker_fee_rate, wanted, price);
     if (user.balance < needGtc)
       throw new TradeError(`Saldo insuficiente. Esta ordem precisa de ${(needGtc / 100).toFixed(2)} Fichas de garantia.`);
   }
@@ -325,8 +347,8 @@ async function placeOrder(client, p) {
     for (const mk of live) {
       if (left <= 0) break;
       if (mk.user_id === p.userId) { if (stp === 'maker') continue; break; }
-      const q = Math.min(left, mk.remaining), tp = 100 - mk.price;
-      cost += q * eff(tp); exact += feeExact(m.taker_fee_rate, q, tp); left -= q;
+      const q = Math.min(left, mk.remaining), tp = comp(mk.price);
+      cost += costUp(q, eff(tp)); exact += feeExact(m.taker_fee_rate, q, tp); left = q2(left - q);
     }
     if (left > 0) throw new TradeError('Tudo ou nada: não há contratos suficientes no livro para executar a ordem inteira agora.');
     const total = cost + Math.ceil(exact - 1e-9);
@@ -340,6 +362,7 @@ async function placeOrder(client, p) {
     [p.userId, m.id, side, price, wanted, covered, type, tif, expiresAt, postOnly, reduceOnly, maxCost, clientOrderId, stp, cancelOnPause, groupId]);
   const order = ins.rows[0];
 
+  order.rounding_acc = 0;
   let filled = 0, spent = 0, spentEff = 0, fees = 0, lastYes = null, stoppedForFunds = false, selfStop = false;
   const makerFills = new Map(), groupsHit = new Set();
 
@@ -351,14 +374,14 @@ async function placeOrder(client, p) {
       if (stp === 'maker') { await cancelOrderRow(client, mk, 'self_trade'); continue; }
       selfStop = true; break;   // taker_at_cross: a ordem que chegou para aqui e o resto é cancelado
     }
-    const tPrice = 100 - mk.price;
-    let q = Math.min(order.remaining, mk.remaining);
+    const tPrice = comp(mk.price);
+    let q = q2(Math.min(order.remaining, mk.remaining));
     while (q > 0) {
       const tf = orderFee(order, m.taker_fee_rate, q, tPrice);
       await client.query('SAVEPOINT fill');
       const oSnap = { ...order };
       const okT = await applySide(client, order, q, tPrice, tf.fee, floor);
-      if (!okT) { await client.query('ROLLBACK TO SAVEPOINT fill'); Object.assign(order, oSnap); q = Math.floor(q / 2); continue; }
+      if (!okT) { await client.query('ROLLBACK TO SAVEPOINT fill'); Object.assign(order, oSnap); q = U.halve(q, m.fractional !== false); continue; }
       const mf = orderFee(mk, m.maker_fee_rate, q, mk.price);
       const mkSnap = { ...mk };
       const okM = await applySide(client, mk, q, mk.price, mf.fee, floor);
@@ -371,8 +394,8 @@ async function placeOrder(client, p) {
       await client.query('RELEASE SAVEPOINT fill');
       order.fee_exact = tf.exact; order.fee_charged = tf.charged;
       mk.fee_exact = mf.exact; mk.fee_charged = mf.charged;
-      order.remaining -= q; mk.remaining -= q;
-      if (mk.remaining === 0) { mk.status = 'filled'; if (mk.reserved > 0) { await moveBalance(client, mk.user_id, mk.reserved); mk.reserved = 0; } }
+      order.remaining = q2(order.remaining - q); mk.remaining = q2(mk.remaining - q);
+      if (mk.remaining <= 0) { mk.status = 'filled'; if (mk.reserved > 0) { await moveBalance(client, mk.user_id, mk.reserved); mk.reserved = 0; } }
       await saveOrder(client, mk);
       const yesPrice = side === 'YES' ? tPrice : mk.price;
       await client.query(
@@ -381,9 +404,9 @@ async function placeOrder(client, p) {
       for (const g of [order.order_group_id, mk.order_group_id]) if (g) {
         await client.query('INSERT INTO order_group_fills (group_id, qty) VALUES ($1,$2)', [g, q]); groupsHit.add(g);
       }
-      filled += q; spent += q * tPrice; spentEff += q * eff(tPrice); fees += tf.fee; lastYes = yesPrice;
+      filled = q2(filled + q); spent += milli(q, tPrice); spentEff += milli(q, eff(tPrice)); fees += tf.fee; lastYes = yesPrice;
       const agg = makerFills.get(mk.id) || { user: mk.user_id, side: mk.side, qty: 0, price: mk.price };
-      agg.qty += q; makerFills.set(mk.id, agg);
+      agg.qty = q2(agg.qty + q); makerFills.set(mk.id, agg);
       break;
     }
     if (q === 0) { stoppedForFunds = true; break; }
@@ -394,8 +417,8 @@ async function placeOrder(client, p) {
 
   // O que sobrou: 'gtc' fica no livro com garantia travada; 'ioc' e mercado cancelam o resto
   if (order.remaining > 0 && tif === 'gtc' && !selfStop) {
-    const uncovered = Math.max(0, order.remaining - order.covered_remaining);
-    const need = uncovered * eff(price) + makerFeeReserve(m.maker_fee_rate, order.remaining, price);
+    const uncovered = Math.max(0, q2(order.remaining - order.covered_remaining));
+    const need = costUp(uncovered, eff(price)) + makerFeeReserve(m.maker_fee_rate, order.remaining, price);
     if (await moveBalance(client, order.user_id, -need)) { order.reserved += need; order.status = 'open'; }
     else { order.status = 'cancelled'; order.cancel_reason = 'insufficient_funds'; }
   } else if (order.remaining > 0) {
@@ -415,7 +438,7 @@ async function placeOrder(client, p) {
     await client.query('UPDATE markets SET last_price=$1, volume=volume+$2 WHERE id=$3', [lastYes, filled, m.id]);
     await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [m.id, lastYes]);
     for (const f of makerFills.values()) {
-      await notify(client, f.user, `Sua ordem de ${f.side === 'YES' ? 'SIM' : 'NÃO'} a ${f.price}¢ executou ${f.qty} contrato(s) em "${m.title}".`, `#/mercado/${m.id}`);
+      await notify(client, f.user, `Sua ordem de ${f.side === 'YES' ? 'SIM' : 'NÃO'} a ${U.br(f.price)}¢ executou ${U.br(f.qty)} contrato(s) em "${m.title}".`, `#/mercado/${m.id}`);
     }
   }
   if (type === 'market' && filled === 0 && !stoppedForFunds && !selfStop && !live.some(o => o.user_id !== p.userId))
@@ -423,7 +446,7 @@ async function placeOrder(client, p) {
   if (filled === 0 && stoppedForFunds && tif !== 'gtc') throw new TradeError('Saldo insuficiente para executar.');
 
   return { orderId: order.id, status: order.status, filled, resting: order.status === 'open' ? order.remaining : 0,
-    avgPrice: filled ? spent / filled : 0, cost: spentEff, fees, marketId: m.id, cancelReason: order.cancel_reason || null,
+    avgPrice: filled ? spent / 1000 / filled : 0, cost: Math.round(spentEff) / 1000, fees, marketId: m.id, cancelReason: order.cancel_reason || null,
     clientOrderId };
 }
 
@@ -447,24 +470,25 @@ async function amendOrder(client, orderId, userId, { price, qty }) {
   if (!o || o.user_id !== userId) throw new TradeError('Ordem não encontrada.', 404);
   if (o.status !== 'open') throw new TradeError('Esta ordem não está aberta.');
   await checkExchange(client);
+  const am = await getMarket(client, o.market_id), st = U.structureOf(am);
   const newPrice = price === undefined || price === null || price === '' ? o.price : Number(price);
   const newQty = qty === undefined || qty === null || qty === '' ? o.remaining : Number(qty);
-  if (!Number.isInteger(newQty) || newQty < 1) throw new TradeError('Quantidade inválida.');
-  if (!Number.isInteger(newPrice) || newPrice < 1 || newPrice > 99) throw new TradeError('Preço inválido: use de 1¢ a 99¢.');
+  if (!U.isQty(newQty, am.fractional !== false)) throw new TradeError('Quantidade inválida.');
+  if (!U.isPrice(newPrice, st)) throw new TradeError(U.priceError(st));
   if (newPrice === o.price && newQty === o.remaining) return { orderId: o.id, status: 'open', resting: o.remaining, kept: true };
   if (newPrice === o.price && newQty < o.remaining) {
     // Diminuir: mantém a prioridade. Libera primeiro a parte com garantia travada.
-    const dec = o.remaining - newQty;
-    const uncovered = o.remaining - o.covered_remaining;
+    const dec = q2(o.remaining - newQty);
+    const uncovered = q2(o.remaining - o.covered_remaining);
     const fromUnc = Math.min(dec, uncovered);
-    o.covered_remaining -= (dec - fromUnc);
+    o.covered_remaining = q2(o.covered_remaining - (dec - fromUnc));
     // Garantia que continua necessária: preço da parte descoberta + taxa máxima de maker do que sobrou
     const mk = await getMarket(client, o.market_id);
-    const needed = (newQty - o.covered_remaining) * (o.price - (o.side === 'YES' ? floorOf(mk) : 0)) + makerFeeReserve(mk.maker_fee_rate, newQty, o.price);
+    const needed = costUp(q2(newQty - o.covered_remaining), p1(o.price - (o.side === 'YES' ? floorOf(mk) : 0))) + makerFeeReserve(mk.maker_fee_rate, newQty, o.price);
     const release = Math.max(0, o.reserved - needed);
     if (release > 0) await moveBalance(client, o.user_id, release);
     o.reserved -= release;
-    o.remaining = newQty; o.qty -= dec;
+    o.remaining = q2(newQty); o.qty = q2(o.qty - dec);
     await saveOrder(client, o);
     return { orderId: o.id, status: 'open', resting: o.remaining, kept: true };
   }
@@ -514,7 +538,7 @@ async function voidMarket(client, marketId, reason = '') {
   for (const c of combos) {
     // Cada lado recebe de volta o que pagou; a taxa volta para quem pagou (quem pediu a cotação).
     const payer = c.fee_payer || c.user_id;
-    const back = { [c.user_id]: c.price * c.qty, [c.maker_id]: (100 - c.price) * c.qty };
+    const back = { [c.user_id]: costUp(c.qty, c.price), [c.maker_id]: costDown(c.qty, comp(c.price)) };
     back[payer] = (back[payer] || 0) + Number(c.fee);
     for (const [uid, v] of Object.entries(back)) await moveBalance(client, Number(uid), v);
     await client.query(`UPDATE combos SET status='voided', payout=$2, closed_at=NOW() WHERE id=$1`, [c.id, back[c.user_id]]);
@@ -665,16 +689,17 @@ async function raiseFloor(client, marketId, newFloor) {
   const pos = (await client.query('SELECT user_id, yes_qty FROM positions WHERE market_id=$1 AND yes_qty>0', [marketId])).rows;
   let credited = 0;
   for (const p of pos) {
-    await moveBalance(client, p.user_id, d * p.yes_qty); credited += d * p.yes_qty;
-    await client.query('UPDATE positions SET realized=realized+$3 WHERE user_id=$1 AND market_id=$2', [p.user_id, marketId, d * p.yes_qty]);
-    await notify(client, p.user_id, `O piso de "${m.title}" subiu para ${newFloor}¢. Você recebeu ${(d * p.yes_qty / 100).toFixed(2)} Fichas pelos seus ${p.yes_qty} contratos de Sim.`, `#/mercado/${marketId}`);
+    const cr = costDown(p.yes_qty, d);
+    await moveBalance(client, p.user_id, cr); credited += cr;
+    await client.query('UPDATE positions SET realized=realized+$3 WHERE user_id=$1 AND market_id=$2', [p.user_id, marketId, cr]);
+    await notify(client, p.user_id, `O piso de "${m.title}" subiu para ${newFloor}¢. Você recebeu ${(cr / 100).toFixed(2)} Fichas pelos seus ${U.br(p.yes_qty)} contratos de Sim.`, `#/mercado/${marketId}`);
   }
   let cancelled = 0;
   const open = (await client.query(`SELECT * FROM orders WHERE market_id=$1 AND status='open'`, [marketId])).rows;
   for (const o of open) {
     if ((o.side === 'YES' && o.price <= newFloor) || (o.side === 'NO' && o.price >= 100 - newFloor)) { await cancelOrderRow(client, o, 'floor_raised'); cancelled++; continue; }
     if (o.side === 'YES') {
-      const back = Math.min(o.reserved, d * Math.max(0, o.remaining - o.covered_remaining));
+      const back = Math.min(o.reserved, costDown(Math.max(0, q2(o.remaining - o.covered_remaining)), d));
       if (back > 0) { await moveBalance(client, o.user_id, back); o.reserved -= back; await saveOrder(client, o); }
     }
   }
@@ -733,9 +758,9 @@ async function settleMarket(client, marketId, outcome, cascade = true, value = n
   const desc = m.kind === 'scalar' ? `com valor ${value}${m.unit} (Sim paga ${yesPay}¢, Não paga ${100 - yesPay}¢)` : `como ${outcome === 'YES' ? 'SIM' : 'NÃO'}`;
   for (const p of rows) {
     const fl = floorOf(m);
-    const payout = p.yes_qty * (yesPay - fl) + p.no_qty * (100 - yesPay);
+    const payout = costDown(p.yes_qty, yesPay - fl) + costDown(p.no_qty, 100 - yesPay);
     if (payout > 0) { await moveBalance(client, p.user_id, payout); winners++; paid += payout; }
-    const realized = p.realized + payout - p.yes_cost - p.no_cost;
+    const realized = Number(p.realized) + payout - Number(p.yes_cost) - Number(p.no_cost);
     await client.query(
       `UPDATE positions SET yes_qty=0, no_qty=0, yes_cost=0, no_cost=0, realized=$3 WHERE user_id=$1 AND market_id=$2`,
       [p.user_id, marketId, realized]);
@@ -772,7 +797,7 @@ async function settleCombos(client, marketId) {
     const lost = c.legs.some(l => { const x = byId.get(l.market_id); return x?.status === 'settled' && x.outcome !== l.side; });
     const won = !lost && c.legs.every(l => { const x = byId.get(l.market_id); return x?.status === 'settled' && x.outcome === l.side; });
     if (!lost && !won) continue;
-    const pool = 100 * c.qty;
+    const pool = costDown(c.qty, 100);
     if (won) await moveBalance(client, c.user_id, pool); else await moveBalance(client, c.maker_id, pool);
     await client.query(`UPDATE combos SET status=$2, payout=$3, closed_at=NOW() WHERE id=$1`, [c.id, won ? 'won' : 'lost', won ? pool : 0]);
     await notify(client, c.user_id, won ? `Seu combo #${c.id} acertou todas as pernas! Você recebeu ${(pool / 100).toFixed(2)} Fichas.`
@@ -787,7 +812,7 @@ async function settleCombos(client, marketId) {
 // Livro agregado por preço
 async function orderBook(db, marketId) {
   const { rows } = await db.query(
-    `SELECT side, price, SUM(remaining)::int AS qty, COUNT(*)::int AS n FROM orders
+    `SELECT side, price, SUM(remaining)::float8 AS qty, COUNT(*)::int AS n FROM orders
      WHERE market_id=$1 AND status='open' GROUP BY side, price ORDER BY price DESC`, [marketId]);
   return {
     yes: rows.filter(r => r.side === 'YES').map(r => ({ price: r.price, qty: r.qty })),
@@ -799,23 +824,25 @@ async function orderBook(db, marketId) {
 async function quote(db, { userId, marketId, side, price, qty, type }) {
   const m = (await db.query('SELECT * FROM markets WHERE id=$1', [marketId])).rows[0];
   if (!m) throw new TradeError('Mercado não encontrado.', 404);
-  qty = Math.max(0, Math.min(1000000, parseInt(qty, 10) || 0));
-  price = type === 'market' ? 99 : Math.max(1, Math.min(99, parseInt(price, 10) || 0));
+  const st = U.structureOf(m);
+  qty = q2(Math.max(0, Math.min(1000000, Number(qty) || 0)));
+  if (m.fractional === false) qty = Math.floor(qty);
+  price = type === 'market' ? U.maxPrice(st) : p1(Math.max(U.minPrice(st), Math.min(U.maxPrice(st), Number(price) || 0)));
   const makers = (await db.query(
     `SELECT price, remaining FROM orders WHERE market_id=$1 AND side=$2 AND status='open' AND price >= $3 AND user_id<>$4
-     ORDER BY price DESC, id ASC`, [marketId, side === 'YES' ? 'NO' : 'YES', 100 - price, userId || 0])).rows;
+     ORDER BY price DESC, id ASC`, [marketId, side === 'YES' ? 'NO' : 'YES', comp(price), userId || 0])).rows;
   const fl = side === 'YES' ? floorOf(m) : 0;
   let left = qty, cost = 0, fees = 0, filled = 0;
   for (const mk of makers) {
     if (left <= 0) break;
-    const q = Math.min(left, mk.remaining), tp = 100 - mk.price;
-    cost += q * (tp - fl); fees += feeExact(m.taker_fee_rate, q, tp); filled += q; left -= q;
+    const q = Math.min(left, mk.remaining), tp = comp(mk.price);
+    cost += costUp(q, p1(tp - fl)); fees += feeExact(m.taker_fee_rate, q, tp); filled = q2(filled + q); left = q2(left - q);
   }
   fees = Math.ceil(fees - 1e-9);
   const resting = type === 'limit' ? left : 0;
-  const restingCollateral = resting * (price - fl) + makerFeeReserve(m.maker_fee_rate, resting, price);
+  const restingCollateral = costUp(resting, p1(price - fl)) + makerFeeReserve(m.maker_fee_rate, resting, price);
   return { filled, avgPrice: filled ? cost / filled : 0, cost, fees, resting, restingCollateral,
-    total: cost + fees + restingCollateral, payoutIfWin: (filled + resting) * (100 - fl) };
+    total: cost + fees + restingCollateral, payoutIfWin: costDown(q2(filled + resting), p1(100 - fl)) };
 }
 
 // ---------- Taxas por série, ajuste por evento e mudanças agendadas (como a Kalshi) ----------

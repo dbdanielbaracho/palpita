@@ -7,6 +7,10 @@ let me = null, categories = [], chart = null, current = null, cfg = { start_bala
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const nf = (n, d = 2) => Number(n).toLocaleString('pt-BR', { minimumFractionDigits: d, maximumFractionDigits: d });
 const F = cents => nf(cents / 100);                         // centavos -> "12,34"
+// v4.2: quantidade com até 2 casas (frações de contrato) e preço com até 1 casa (décimo de centavo), como na Kalshi
+const nq = n => Number(n).toLocaleString('pt-BR', { maximumFractionDigits: 2 });
+const pc = n => Number(n).toLocaleString('pt-BR', { maximumFractionDigits: 1 });
+const cp = p => Math.round((100 - p) * 10) / 10;            // preço do lado oposto
 const SF = cents => (cents >= 0 ? '+' : '−') + F(Math.abs(cents));
 const fmtDate = d => new Date(d).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' });
 const fmtDT = d => new Date(d).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
@@ -32,7 +36,7 @@ function addLeg(leg) {
 }
 const TIF_LBL = { gtc: 'Até cancelar', ioc: 'Imediata ou cancela', fok: 'Tudo ou nada' };
 const REASON_LBL = { user: 'cancelada por você', expired: 'venceu', self_trade: 'autonegociação', ioc: 'resto cancelado (imediata)', fok: 'tudo ou nada',
-  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração', bot_refresh: 'renovação do formador', exchange_paused: 'pausa geral', order_group: 'limite do grupo de ordens', market_voided: 'mercado anulado', floor_raised: 'piso de liquidação subiu', fee_change: 'taxa de maker subiu' };
+  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração', bot_refresh: 'renovação do formador', exchange_paused: 'pausa geral', order_group: 'limite do grupo de ordens', market_voided: 'mercado anulado', floor_raised: 'piso de liquidação subiu', fee_change: 'taxa de maker subiu', tick_size_change: 'mudança na grade de preço' };
 
 async function toggleWatch(eventId, on) {
   if (!me) { location.hash = '#/entrar'; return; }
@@ -113,7 +117,7 @@ function connectStream() {
 
 // ---------- componentes ----------
 function statusBadge(m) {
-  if (m.status === 'settled' && isScalar(m)) return `<span class="badge">Apurado: ${fmtVal(m, m.settle_value)} · Sim pagou ${m.yes_payout}¢</span>`;
+  if (m.status === 'settled' && isScalar(m)) return `<span class="badge">Apurado: ${fmtVal(m, m.settle_value)} · Sim pagou ${pc(m.yes_payout)}¢</span>`;
   if (m.status === 'settled') return `<span class="badge badge-${m.outcome === 'YES' ? 'yes' : 'no'}">Resultado: ${sideLbl(m.outcome)}</span>`;
   if (m.status === 'determined' || m.status === 'amended') return `<span class="badge badge-warn">${m.status === 'amended' ? 'Resultado corrigido' : 'Resultado determinado'}: ${isScalar(m) ? fmtVal(m, m.settle_value) : sideLbl(m.outcome)} · paga ${fmtDate(m.settle_after)}</span>`;
   if (m.status === 'disputed') return `<span class="badge badge-warn">Resultado contestado (${isScalar(m) ? fmtVal(m, m.settle_value) : sideLbl(m.outcome)}): em análise</span>`;
@@ -123,8 +127,8 @@ function statusBadge(m) {
   if (m.paused) return '<span class="badge badge-warn">Pausado</span>';
   return `<span>Encerra ${fmtDate(m.close_at)}</span>`;
 }
-const yesBtnPrice = m => m.ask ?? '—';
-const noBtnPrice = m => m.bid != null ? 100 - m.bid : '—';
+const yesBtnPrice = m => m.ask != null ? pc(m.ask) : '—';
+const noBtnPrice = m => m.bid != null ? pc(cp(m.bid)) : '—';
 
 function eventCard(e) {
   const single = e.markets.length === 1, m = e.markets[0];
@@ -140,7 +144,7 @@ function eventCard(e) {
     <div class="cat"><span>${esc(e.category)}${e.markets.length > 1 ? ' · ' + e.markets.length + ' resultados' : ''}${isScalar(m) ? ' · escalar' : ''}</span>
       <button class="star ${e.watched ? 'on' : ''}" data-watch="${e.id}" title="${e.watched ? 'Remover dos favoritos' : 'Adicionar aos favoritos'}" aria-label="Favorito">${e.watched ? '★' : '☆'}</button></div>
     <div class="title">${esc(e.title)}</div>${body}
-    <div class="meta"><span>Vol. ${nf(e.volume, 0)} contratos</span>${single ? statusBadge(m) : (e.open ? `<span>Encerra ${fmtDate(e.close_at)}</span>` : '<span class="badge">Encerrado</span>')}</div>
+    <div class="meta"><span>Vol. ${nq(e.volume)} contratos</span>${single ? statusBadge(m) : (e.open ? `<span>Encerra ${fmtDate(e.close_at)}</span>` : '<span class="badge">Encerrado</span>')}</div>
   </a>`;
 }
 
@@ -185,7 +189,7 @@ function drawDepth(bids, asks, canvas) {
       { label: 'Compras de Sim', data: b.reverse(), borderColor: '#059669', backgroundColor: '#05966926', fill: true, stepped: true, pointRadius: 0 },
       { label: 'Vendas de Sim', data: a, borderColor: '#dc2626', backgroundColor: '#dc262626', fill: true, stepped: true, pointRadius: 0 } ] },
     options: { maintainAspectRatio: false, animation: false, parsing: false,
-      plugins: { legend: { labels: { color: muted } }, tooltip: { callbacks: { label: c => ` ${c.dataset.label}: ${nf(c.parsed.y, 0)} contratos até ${c.parsed.x}¢` } } },
+      plugins: { legend: { labels: { color: muted } }, tooltip: { callbacks: { label: c => ` ${c.dataset.label}: ${nq(c.parsed.y)} contratos até ${c.parsed.x}¢` } } },
       scales: { x: { type: 'linear', min: 0, max: 100, ticks: { callback: v => v + '¢', color: muted }, grid: { color: grid } },
         y: { beginAtZero: true, ticks: { color: muted }, grid: { color: grid } } } },
   });
@@ -243,7 +247,7 @@ async function pageEvent(id) {
         ${d.event.description ? `<p class="sub">${esc(d.event.description)}</p>` : ''}
         ${d.event.mutually_exclusive ? '<p class="muted small">Só um resultado pode ser SIM. Quando ele for confirmado, os demais são liquidados como NÃO.</p>' : ''}
         <div class="table-wrap"><table class="otable"><thead><tr><th>Resultado</th><th class="num">Chance</th><th></th></tr></thead><tbody>
-        ${d.markets.map(m => `<tr><td><a href="#/mercado/${m.id}" class="oname">${esc(m.title)}</a><div class="small muted">Vol. ${nf(m.volume, 0)} · ${statusBadge(m)}</div></td>
+        ${d.markets.map(m => `<tr><td><a href="#/mercado/${m.id}" class="oname">${esc(m.title)}</a><div class="small muted">Vol. ${nq(m.volume)} · ${statusBadge(m)}</div></td>
           <td class="num"><b class="big">${m.chance}%</b></td>
           <td class="num nowrap">${m.status === 'open' && !m.paused ? `<a class="pill pill-yes" href="#/mercado/${m.id}?lado=YES">Sim ${yesBtnPrice(m)}¢</a>
             <a class="pill pill-no" href="#/mercado/${m.id}?lado=NO">Não ${noBtnPrice(m)}¢</a>` : ''}</td></tr>`).join('')}
@@ -261,7 +265,7 @@ async function pageMarket(id, params) {
   const state = { tab: 'BUY', side: params.get('lado') === 'NO' ? 'NO' : 'YES', type: 'limit', price: null, qty: 10, period: 'Tudo', bookView: 'table',
     tif: 'gtc', expires: '', postOnly: false, cancelOnPause: false, maxCost: '', stp: 'taker_at_cross', adv: false };
   let d = await api('/markets/' + id);
-  if (state.price == null) state.price = state.side === 'YES' ? (d.market.ask ?? d.market.chance) : (d.market.bid != null ? 100 - d.market.bid : 100 - d.market.chance);
+  if (state.price == null) state.price = state.side === 'YES' ? (d.market.ask ?? d.market.chance) : (d.market.bid != null ? cp(d.market.bid) : cp(d.market.chance));
   const multi = d.siblings.length > 1;
 
   app.innerHTML = `
@@ -293,7 +297,7 @@ async function pageMarket(id, params) {
         ${m.bid != null || m.ask != null ? `<span class="spread">Compra ${m.bid ?? '—'}¢ · Venda ${m.ask ?? '—'}¢</span>` : ''}</div>`}
       <div class="periods">${Object.keys(PERIODS).map(k => `<button data-period="${k}" class="${state.period === k ? 'active' : ''}">${k}</button>`).join('')}</div>
       <div class="chart-box"><canvas id="chart"></canvas></div>
-      <div class="meta" style="margin-top:12px"><span>Volume: ${nf(m.volume, 0)} contratos</span>${statusBadge(m)}</div>`;
+      <div class="meta" style="margin-top:12px"><span>Volume: ${nq(m.volume)} contratos</span>${statusBadge(m)}</div>`;
     drawChart(d.history, $('#chart'), state.period, m);
     $$('[data-period]').forEach(b => b.onclick = () => { state.period = b.dataset.period; renderHead(); });
     $('#starBtn').onclick = async () => { try { await toggleWatch(d.event.id, !d.watched); d.watched = !d.watched; renderHead(); } catch (e) { toast(e.message); } };
@@ -304,7 +308,7 @@ async function pageMarket(id, params) {
     const bids = d.book.yes;                                                                                    // compras de SIM
     const max = Math.max(1, ...asks.map(r => r.qty), ...bids.map(r => r.qty));
     const row = (r, kind) => `<div class="brow ${kind}" data-price="${r.price}" data-kind="${kind}"><i style="width:${r.qty / max * 100}%"></i>
-      <span class="bp">${r.price}¢</span><span class="bq">${nf(r.qty, 0)}</span><span class="bt">${F(r.qty * r.price)}</span></div>`;
+      <span class="bp">${pc(r.price)}¢</span><span class="bq">${nq(r.qty)}</span><span class="bt">${F(r.qty * r.price)}</span></div>`;
     const toggle = `<div class="periods bookview"><button data-bv="table" class="${state.bookView === 'table' ? 'active' : ''}">Tabela</button><button data-bv="depth" class="${state.bookView === 'depth' ? 'active' : ''}">Profundidade</button></div>`;
     if (state.bookView === 'depth' && (asks.length || bids.length)) {
       $('#book').innerHTML = toggle + '<div class="chart-box depth"><canvas id="depth"></canvas></div><p class="small muted">Verde: contratos que as pessoas querem comprar até cada preço. Vermelho: contratos à venda até cada preço.</p>';
@@ -335,7 +339,7 @@ async function pageMarket(id, params) {
     $('#rules').innerHTML = `<div class="rules">${esc(m.rules)}</div>
       <div class="kv"><span>Fonte oficial</span><b>${esc(m.source) || '—'}</b></div>
       <div class="kv"><span>Encerramento</span><b>${new Date(m.close_at).toLocaleString('pt-BR')}</b></div>
-      ${m.settlement_floor ? `<div class="kv"><span>Piso de liquidação</span><b>${m.settlement_floor}¢ já garantidos e pagos a quem tinha Sim. Agora o Sim custa preço − ${m.settlement_floor}¢ e recebe o valor final − ${m.settlement_floor}¢.</b></div>` : ''}
+      ${m.settlement_floor ? `<div class="kv"><span>Piso de liquidação</span><b>${pc(m.settlement_floor)}¢ já garantidos e pagos a quem tinha Sim. Agora o Sim custa preço − ${pc(m.settlement_floor)}¢ e recebe o valor final − ${pc(m.settlement_floor)}¢.</b></div>` : ''}
       <div class="kv"><span>Pagamento</span><b>${isScalar(m) ? `Proporcional: Sim recebe de 0¢ (${fmtVal(m, m.floor_value)}) a 100¢ (${fmtVal(m, m.cap_value)}); Não recebe o restante` : '100¢ (1 Ficha) por contrato vencedor'}</b></div>
       <div class="kv"><span>Taxa taker / maker</span><b>${nf(m.taker_fee_rate * 100, 2)}% / ${nf(m.maker_fee_rate * 100, 2)}% × C × P × (1−P)</b></div>
       ${d.fee ? `<div class="kv"><span>Origem da taxa</span><b>${d.fee.source === 'event' ? 'Ajuste deste evento' : 'Série ' + esc(d.fee.series)} · ${esc(FEE_LABEL[d.fee.type] || d.fee.type)} · multiplicador ${nf(d.fee.mult, 2)}</b></div>` : ''}
@@ -347,7 +351,7 @@ async function pageMarket(id, params) {
   function renderTrades() {
     $('#trades').innerHTML = d.trades.length ? `<div class="table-wrap"><table><thead><tr><th>Quando</th><th>Lado do agressor</th><th class="num">Preço do Sim</th><th class="num">Contratos</th></tr></thead><tbody>
       ${d.trades.map(t => `<tr><td>${fmtDT(t.created_at)}</td><td><b class="${t.taker_side === 'YES' ? 'pos' : 'neg'}">${sideLbl(t.taker_side)}</b></td>
-        <td class="num">${t.yes_price}¢</td><td class="num">${nf(t.qty, 0)}</td></tr>`).join('')}</tbody></table></div>`
+        <td class="num">${pc(t.yes_price)}¢</td><td class="num">${nq(t.qty)}</td></tr>`).join('')}</tbody></table></div>`
       : '<div class="muted">Nenhum negócio ainda.</div>';
   }
 
@@ -356,7 +360,7 @@ async function pageMarket(id, params) {
     $('#myOrders').innerHTML = `<div class="table-wrap"><table><thead><tr><th>Ordem</th><th class="num">Preço</th><th class="num">Restante</th><th></th></tr></thead><tbody>
       ${d.orders.map(o => `<tr data-row="${o.id}"><td>Comprar <b class="${o.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(o.side)}</b>
           <div class="small muted">${TIF_LBL[o.tif] || ''}${o.post_only ? ' · só maker' : ''}${o.expires_at ? ' · vence ' + fmtDT(o.expires_at) : ''}${o.client_order_id ? ' · id ' + esc(o.client_order_id) : ''}</div></td>
-        <td class="num">${o.price}¢</td><td class="num">${nf(o.remaining, 0)} / ${nf(o.qty, 0)}</td>
+        <td class="num">${pc(o.price)}¢</td><td class="num">${nq(o.remaining)} / ${nq(o.qty)}</td>
         <td class="num nowrap"><button class="btn btn-ghost btn-sm" data-edit="${o.id}" data-p="${o.price}" data-q="${o.remaining}">Editar</button>
           <button class="btn btn-ghost btn-sm" data-cancel="${o.id}">Cancelar</button></td></tr>`).join('')}
       </tbody></table></div><p class="small muted">"Vender Sim" aparece aqui como "Comprar Não" pelo preço complementar (100¢ − preço), como na Kalshi.</p>`;
@@ -365,8 +369,8 @@ async function pageMarket(id, params) {
     });
     $$('[data-edit]').forEach(b => b.onclick = () => {
       const row = $(`[data-row="${b.dataset.edit}"]`);
-      row.innerHTML = `<td colspan="4"><div class="editrow">Preço <input type="number" min="1" max="99" value="${b.dataset.p}" class="ep">¢
-        Contratos <input type="number" min="1" value="${b.dataset.q}" class="eq">
+      row.innerHTML = `<td colspan="4"><div class="editrow">Preço <input type="number" step="any" min="0.1" max="99.9" value="${b.dataset.p}" class="ep">¢
+        Contratos <input type="number" step="any" min="0.01" value="${b.dataset.q}" class="eq">
         <button class="btn btn-primary btn-sm es">Salvar</button><button class="btn btn-ghost btn-sm ex">Voltar</button>
         <div class="small muted">Diminuir a quantidade no mesmo preço mantém seu lugar na fila. Mudar o preço ou aumentar cria uma ordem nova (vai para o fim da fila).</div></div></td>`;
       row.querySelector('.ex').onclick = () => renderMyOrders();
@@ -384,8 +388,8 @@ async function pageMarket(id, params) {
     const m = d.market, panel = $('#trade');
     const pos = d.position && (d.position.yes_qty || d.position.no_qty) ? d.position : null;
     const posHtml = pos ? `<div class="section"><h2>Sua posição</h2>
-      ${pos.yes_qty ? `<div class="kv"><span>Sim</span><b>${nf(pos.yes_qty, 0)} contratos · custo médio ${nf(pos.yes_cost / pos.yes_qty, 1)}¢</b></div>` : ''}
-      ${pos.no_qty ? `<div class="kv"><span>Não</span><b>${nf(pos.no_qty, 0)} contratos · custo médio ${nf(pos.no_cost / pos.no_qty, 1)}¢</b></div>` : ''}
+      ${pos.yes_qty ? `<div class="kv"><span>Sim</span><b>${nq(pos.yes_qty)} contratos · custo médio ${nf(pos.yes_cost / pos.yes_qty, 1)}¢</b></div>` : ''}
+      ${pos.no_qty ? `<div class="kv"><span>Não</span><b>${nq(pos.no_qty)} contratos · custo médio ${nf(pos.no_cost / pos.no_qty, 1)}¢</b></div>` : ''}
       <div class="kv"><span>Lucro realizado</span><b class="${cls(pos.realized)}">${SF(pos.realized)}</b></div></div>` : '';
     if (m.status !== 'open' || m.paused) {
       const det = ['determined', 'amended', 'disputed'].includes(m.status);
@@ -395,7 +399,7 @@ async function pageMarket(id, params) {
           ? 'Há uma contestação em análise; o pagamento espera a decisão.' : `O pagamento sai em ${fmtDate(m.settle_after)}, se ninguém contestar.`}`
         : m.status === 'voided'
         ? 'Este mercado foi <b>anulado</b>. Todos receberam de volta o que pagaram nas posições abertas e as taxas.' : m.status === 'settled'
-        ? (isScalar(m) ? `Valor apurado: <b>${fmtVal(m, m.settle_value)}</b>. Cada Sim pagou ${m.yes_payout}¢ e cada Não pagou ${100 - m.yes_payout}¢.` : `Resultado: <b>${sideLbl(m.outcome)}</b>. Os contratos vencedores já foram pagos.`)
+        ? (isScalar(m) ? `Valor apurado: <b>${fmtVal(m, m.settle_value)}</b>. Cada Sim pagou ${pc(m.yes_payout)}¢ e cada Não pagou ${cp(m.yes_payout)}¢.` : `Resultado: <b>${sideLbl(m.outcome)}</b>. Os contratos vencedores já foram pagos.`)
         : m.under_review ? 'O resultado está em revisão pela administração.' : m.paused ? 'A administração pausou temporariamente este mercado.' : 'Aguardando a definição do resultado.'}</p>${posHtml}
         ${canDispute ? `<div class="section"><h2>Contestar o resultado</h2><p class="sub">Se você acha que o resultado está errado, explique com base na fonte oficial. A administração analisa antes de pagar.</p>
           <textarea id="dispReason" rows="3" maxlength="500" placeholder="Ex.: a fonte oficial publicou outro valor"></textarea>
@@ -415,7 +419,7 @@ async function pageMarket(id, params) {
     if (sell && !held('YES') && !held('NO')) state.tab = 'BUY';
     if (state.tab === 'SELL' && !held(state.side)) state.side = held('YES') ? 'YES' : 'NO';
     const yesP = sell ? (m.bid ?? '—') : (m.ask ?? '—');
-    const noP = sell ? (m.ask != null ? 100 - m.ask : '—') : (m.bid != null ? 100 - m.bid : '—');
+    const noP = sell ? (m.ask != null ? cp(m.ask) : '—') : (m.bid != null ? cp(m.bid) : '—');
     panel.innerHTML = `
       <div class="tabs"><button data-tab="BUY" class="${state.tab === 'BUY' ? 'active' : ''}">Comprar</button>
         <button data-tab="SELL" class="${state.tab === 'SELL' ? 'active' : ''}" ${!held('YES') && !held('NO') ? 'disabled title="Você não tem contratos para vender"' : ''}>Vender</button></div>
@@ -426,9 +430,10 @@ async function pageMarket(id, params) {
       <div class="seg"><button data-type="limit" class="${state.type === 'limit' ? 'active' : ''}">Ordem limitada</button>
         <button data-type="market" class="${state.type === 'market' ? 'active' : ''}">A mercado</button></div>
       ${state.type === 'limit' ? `<label for="price">Preço limite (¢) — ${sell ? 'mínimo que aceita receber' : 'máximo que aceita pagar'}</label>
-        <input id="price" type="number" min="1" max="99" step="1" value="${state.price}" inputmode="numeric">` : ''}
+        <input id="price" type="number" min="${m.tick || 1}" max="${cp(m.tick || 1)}" step="${m.tick || 1}" value="${state.price}" inputmode="decimal">
+        ${(m.tick || 1) < 1 ? `<div class="small muted">Este mercado aceita preços com décimo de centavo: ${(m.price_ranges || []).map(r => `de ${pc(r.start)}¢ a ${pc(r.end)}¢ em passos de ${pc(r.step)}¢`).join('; ')}.</div>` : ''}` : ''}
       <label for="qty">Contratos${sell ? ` (você tem ${nf(held(state.side), 0)})` : ''}</label>
-      <input id="qty" type="number" min="1" step="1" value="${sell ? Math.min(state.qty, held(state.side)) || held(state.side) : state.qty}" inputmode="numeric">
+      <input id="qty" type="number" min="${m.fractional ? 0.01 : 1}" step="${m.fractional ? 0.01 : 1}" inputmode="decimal" value="${sell ? Math.min(state.qty, held(state.side)) || held(state.side) : state.qty}" inputmode="numeric">
       <details class="adv" ${state.adv ? 'open' : ''}><summary>Opções avançadas</summary>
         ${state.type === 'limit' ? `<label for="tif">Validade</label><select id="tif">
           <option value="gtc" ${state.tif === 'gtc' ? 'selected' : ''}>Até cancelar (fica no livro)</option>
@@ -469,24 +474,24 @@ async function pageMarket(id, params) {
 
   function suggested() {
     const m = d.market;
-    if (state.tab === 'BUY') return state.side === 'YES' ? (m.ask ?? m.chance) : (m.bid != null ? 100 - m.bid : 100 - m.chance);
-    return state.side === 'YES' ? (m.bid ?? m.chance) : (m.ask != null ? 100 - m.ask : 100 - m.chance);
+    if (state.tab === 'BUY') return state.side === 'YES' ? (m.ask ?? m.chance) : (m.bid != null ? cp(m.bid) : cp(m.chance));
+    return state.side === 'YES' ? (m.bid ?? m.chance) : (m.ask != null ? cp(m.ask) : cp(m.chance));
   }
 
   async function updateQuote() {
     const box = $('#summary'); if (!box) return;
     const qty = +$('#qty').value || 0, price = state.type === 'limit' ? (+$('#price')?.value || 0) : null;
-    if (qty <= 0 || (state.type === 'limit' && (price < 1 || price > 99))) { box.innerHTML = ''; return; }
+    if (qty <= 0 || (state.type === 'limit' && (price <= 0 || price >= 100))) { box.innerHTML = ''; return; }
     try {
       const q = await api(`/markets/${id}/quote?side=${state.side}&action=${state.tab}&type=${state.type}&qty=${qty}${price ? '&price=' + price : ''}`);
       const sell = state.tab === 'SELL';
       // Na venda, o motor compra o lado oposto: o preço recebido = 100 − preço pago
-      const avg = q.filled ? (sell ? 100 - q.avgPrice : q.avgPrice) : 0;
+      const avg = q.filled ? (sell ? cp(q.avgPrice) : q.avgPrice) : 0;
       box.innerHTML = `
-        ${q.filled ? `<div><span>Executa agora</span><b>${nf(q.filled, 0)} a ${nf(avg, 1)}¢ (média)</b></div>` : ''}
+        ${q.filled ? `<div><span>Executa agora</span><b>${nq(q.filled)} a ${nf(avg, 1)}¢ (média)</b></div>` : ''}
         ${q.filled ? `<div><span>${sell ? 'Você recebe' : 'Custo'}</span><b>${F(sell ? q.filled * 100 - q.cost : q.cost)} Fichas</b></div>
           <div><span>Taxa (taker)</span><b>${F(q.fees)} Fichas</b></div>` : ''}
-        ${q.resting ? `<div><span>Fica no livro</span><b>${nf(q.resting, 0)} a ${price}¢</b></div>` : ''}
+        ${q.resting ? `<div><span>Fica no livro</span><b>${nq(q.resting)} a ${pc(price)}¢</b></div>` : ''}
         ${!sell && q.resting ? `<div><span>Garantia travada</span><b>${F(q.restingCollateral)} Fichas</b></div>` : ''}
         ${!q.filled && !q.resting ? '<div class="muted">Sem ofertas para executar a mercado agora.</div>' : ''}
         ${!sell ? `<div><span>${isScalar(d.market) ? 'Recebe no máximo' : 'Recebe se acertar'}</span><b class="pos">${F(q.payoutIfWin)} Fichas</b></div>` : ''}`;
@@ -503,9 +508,9 @@ async function pageMarket(id, params) {
     if (state.tab === 'BUY' && state.maxCost) body.max_cost = Math.round(Number(state.maxCost) * 100);
     try {
       const r = await api('/orders', { method: 'POST', body });
-      const msg = r.filled ? `Executado: ${nf(r.filled, 0)} contrato(s).` : '';
+      const msg = r.filled ? `Executado: ${nq(r.filled)} contrato(s).` : '';
       const why = r.cancelReason && r.status === 'cancelled' ? ` Resto cancelado: ${REASON_LBL[r.cancelReason] || r.cancelReason}.` : '';
-      toast(`${msg}${r.resting ? ` ${nf(r.resting, 0)} no livro aguardando.` : ''}${why}`.trim() || 'Ordem enviada.');
+      toast(`${msg}${r.resting ? ` ${nq(r.resting)} no livro aguardando.` : ''}${why}`.trim() || 'Ordem enviada.');
       await refreshMe(); await reload();
     } catch (e) { $('#err').textContent = e.message; btn.disabled = false; }
   }
@@ -548,24 +553,24 @@ async function pagePortfolio() {
       <div class="card"><h2>Posições</h2>${p.positions.length ? `<div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Lado</th><th class="num">Contratos</th>
         <th class="num">Custo médio</th><th class="num">Preço atual</th><th class="num">Valor</th><th class="num">L/P</th><th class="num">Se acertar</th></tr></thead><tbody>
         ${p.positions.map(x => `<tr><td><a href="#/mercado/${x.market_id}" class="link">${esc(x.event_title)}${x.title !== x.event_title ? ' — ' + esc(x.title) : ''}</a></td>
-          <td><b class="${x.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(x.side)}</b></td><td class="num">${nf(x.qty, 0)}</td><td class="num">${nf(x.avg, 1)}¢</td>
-          <td class="num">${x.price}¢</td><td class="num">${F(x.value)}</td><td class="num ${cls(x.pnl)}">${SF(x.pnl)}</td><td class="num">${F(x.payout)}</td></tr>`).join('')}
+          <td><b class="${x.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(x.side)}</b></td><td class="num">${nq(x.qty)}</td><td class="num">${nf(x.avg, 1)}¢</td>
+          <td class="num">${pc(x.price)}¢</td><td class="num">${F(x.value)}</td><td class="num ${cls(x.pnl)}">${SF(x.pnl)}</td><td class="num">${F(x.payout)}</td></tr>`).join('')}
         </tbody></table></div>` : '<div class="empty">Nenhuma posição aberta. <a href="#/" class="link">Veja os mercados</a>.</div>'}</div>
       <div class="card section"><h2>Combos</h2>${p.combos.length ? `<div class="table-wrap"><table><thead><tr><th>Combo</th><th>Pernas</th><th>Seu lado</th><th class="num">Contratos</th><th class="num">Pago</th><th class="num">Valor agora</th><th>Situação</th><th></th></tr></thead><tbody>
         ${p.combos.map(c => `<tr><td>#${c.id}</td><td>${c.legs.map(l => `<div class="small"><b class="${l.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(l.side)}</b> ${esc(l.title)}${l.status === 'settled' ? (l.outcome === l.side ? ' ✔' : ' ✘') : ''}</div>`).join('')}</td>
           <td><b class="${c.my_side === 'YES' ? 'pos' : 'neg'}">${c.my_side === 'YES' ? 'Sim (todas acertam)' : 'Não (alguma erra)'}</b></td>
-          <td class="num">${nf(c.qty, 0)}</td><td class="num">${c.price}¢</td><td class="num">${c.status === 'open' ? `${F(c.value)} (${nf(c.fair, 1)}%)` : '—'}</td>
+          <td class="num">${nq(c.qty)}</td><td class="num">${pc(c.price)}¢</td><td class="num">${c.status === 'open' ? `${F(c.value)} (${nf(c.fair, 1)}%)` : '—'}</td>
           <td>${(c.status === 'won' || c.status === 'lost' ? (c.won ? '<b class="pos">Ganhou</b>' : '<span class="neg">Perdeu</span>') : { open: 'Aberto', sold: 'Vendido', voided: 'Desfeito (perna anulada)' }[c.status])}${c.status !== 'open' && c.payout ? ' · ' + F(c.payout) : ''}</td>
           <td class="num">${c.sellable ? `<button class="btn btn-ghost btn-sm" data-sellcombo="${c.id}">Vender</button>` : ''}</td></tr>`).join('')}
         </tbody></table></div>` : '<div class="muted">Nenhum combo. Em qualquer mercado, use "Adicionar ao combo".</div>'}</div>
       <div class="card section"><h2>Ordens abertas</h2>${orders.length ? `<div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Ordem</th><th class="num">Preço</th><th class="num">Restante</th><th></th></tr></thead><tbody>
         ${orders.map(o => `<tr><td><a href="#/mercado/${o.market_id}" class="link">${esc(o.event_title)}${o.title !== o.event_title ? ' — ' + esc(o.title) : ''}</a></td>
-          <td>Comprar <b class="${o.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(o.side)}</b></td><td class="num">${o.price}¢</td><td class="num">${nf(o.remaining, 0)}/${nf(o.qty, 0)}</td>
+          <td>Comprar <b class="${o.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(o.side)}</b></td><td class="num">${pc(o.price)}¢</td><td class="num">${nq(o.remaining)}/${nq(o.qty)}</td>
           <td class="num"><button class="btn btn-ghost btn-sm" data-cancel="${o.id}">Cancelar</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="muted">Nenhuma ordem aberta.</div>'}</div>
       <div class="card section"><h2>Negócios</h2>${p.trades.length ? `<div class="table-wrap"><table><thead><tr><th>Quando</th><th>Mercado</th><th>Comprou</th><th class="num">Preço</th><th class="num">Contratos</th><th class="num">Taxa</th><th>Tipo</th></tr></thead><tbody>
         ${p.trades.map(t => `<tr><td>${fmtDT(t.created_at)}</td><td><a href="#/mercado/${t.market_id}" class="link">${esc(t.event_title)}${t.title !== t.event_title ? ' — ' + esc(t.title) : ''}</a></td>
-          <td><b class="${t.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(t.side)}</b></td><td class="num">${t.side === 'YES' ? t.yes_price : 100 - t.yes_price}¢</td>
-          <td class="num">${nf(t.qty, 0)}</td><td class="num">${F(t.fee)}</td><td>${t.role === 'taker' ? 'Taker' : 'Maker'}</td></tr>`).join('')}</tbody></table></div>` : '<div class="muted">Nenhum negócio ainda.</div>'}</div>
+          <td><b class="${t.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(t.side)}</b></td><td class="num">${t.side === 'YES' ? t.yes_price : cp(t.yes_price)}¢</td>
+          <td class="num">${nq(t.qty)}</td><td class="num">${F(t.fee)}</td><td>${t.role === 'taker' ? 'Taker' : 'Maker'}</td></tr>`).join('')}</tbody></table></div>` : '<div class="muted">Nenhum negócio ainda.</div>'}</div>
       <div class="card section"><h2>Liquidações</h2>${p.settlements.length ? `<div class="table-wrap"><table><thead><tr><th>Quando</th><th>Mercado</th><th>Resultado</th><th class="num">Recebido</th></tr></thead><tbody>
         ${p.settlements.map(s => `<tr><td>${fmtDT(s.created_at)}</td><td>${esc(s.event_title)}${s.title !== s.event_title ? ' — ' + esc(s.title) : ''}</td>
           <td>${sideLbl(s.outcome)}</td><td class="num pos">${F(s.payout)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="muted">Nenhuma liquidação ainda.</div>'}</div>
@@ -580,7 +585,7 @@ async function pagePortfolio() {
     $$('[data-sellcombo]').forEach(b => b.onclick = async () => {
       try {
         const q = await api(`/combos/${b.dataset.sellcombo}/sell-quote`, { method: 'POST' });
-        b.outerHTML = `<button class="btn btn-primary btn-sm" id="cs${b.dataset.sellcombo}">Receber ${F(q.receive)} (${q.price}¢) — confirmar</button>`;
+        b.outerHTML = `<button class="btn btn-primary btn-sm" id="cs${b.dataset.sellcombo}">Receber ${F(q.receive)} (${pc(q.price)}¢) — confirmar</button>`;
         const c = $('#cs' + b.dataset.sellcombo); const t = setTimeout(() => render(), 15000);
         c.onclick = async () => { clearTimeout(t); try { await api('/combos/accept', { method: 'POST', body: { quoteId: q.quoteId } }); toast('Combo vendido.'); await refreshMe(); render(); } catch (e) { toast(e.message); render(); } };
       } catch (e) { toast(e.message); }
@@ -702,7 +707,7 @@ async function pageQuoteRfqs() {
     const list = await api('/rfqs?role=maker');
     app.innerHTML = `<div class="card section"><h1>Cotar combos</h1>
       <p class="sub">Pedidos de cotação abertos por outras pessoas. Como na Kalshi, sua cotação vale para a quantidade toda e só quem pediu a vê. Informe quanto você paga por contrato pelo Sim e/ou pelo Não do combo (0 = não cota aquele lado; a soma vai até 100¢). Se aceitarem, você fica com o lado oposto ao de quem pediu e o valor sai do seu saldo na hora.</p>
-      ${list.length ? list.map(r => `<div class="card" style="margin:10px 0"><div><b>Pedido #${r.id}</b> · ${nf(r.qty, 0)} contratos · chance de todas acertarem ${nf(r.fair, 1)}%</div>
+      ${list.length ? list.map(r => `<div class="card" style="margin:10px 0"><div><b>Pedido #${r.id}</b> · ${nq(r.qty)} contratos · chance de todas acertarem ${nf(r.fair, 1)}%</div>
         ${r.legs.map(l => `<div class="small"><b class="${l.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(l.side)}</b> ${esc(l.title)}</div>`).join('')}
         <div class="row" style="gap:8px;align-items:end;margin-top:8px">
           <div><label>Você paga pelo Sim (¢)</label><input type="number" min="0" max="99" id="y${r.id}" value="${r.my_quote?.yes_bid ?? 0}"></div>
@@ -732,7 +737,7 @@ function pageCombo() {
       <div><span>Pedido aberto a todos os formadores</span><b>${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}</b></div>
       <div class="table-wrap"><table><thead><tr><th>Formador</th><th>Ficar com o Sim</th><th>Ficar com o Não</th></tr></thead><tbody>
       ${rfq.quotes.map(q => `<tr><td>${esc(q.maker)}</td>
-        <td>${q.yes_price ? `<button class="btn btn-primary btn-sm" data-acc="${q.id}" data-side="YES">${q.yes_price}¢ · ${F(q.yes_price * rfq.qty + fee(q.yes_price))}</button>` : '—'}</td>
+        <td>${q.yes_price ? `<button class="btn btn-primary btn-sm" data-acc="${q.id}" data-side="YES">${pc(q.yes_price)}¢ · ${F(q.yes_price * rfq.qty + fee(q.yes_price))}</button>` : '—'}</td>
         <td>${q.no_price ? `<button class="btn btn-ghost btn-sm" data-acc="${q.id}" data-side="NO">${q.no_price}¢ · ${F(q.no_price * rfq.qty + fee(q.no_price))}</button>` : '—'}</td></tr>`).join('')}
       </tbody></table></div>
       <div class="small muted">O Sim recebe ${F(100 * rfq.qty)} Fichas se todas as pernas acertarem; o Não recebe o mesmo se alguma errar. Os valores dos botões já incluem a taxa.</div>
@@ -740,7 +745,7 @@ function pageCombo() {
     $$('[data-acc]').forEach(b => b.onclick = async () => {
       try {
         const r = await api(`/rfqs/${rfq.id}/accept`, { method: 'POST', body: { quoteId: +b.dataset.acc, side: b.dataset.side } });
-        toast(`Combo fechado: você ficou com o ${r.side === 'YES' ? 'Sim' : 'Não'} a ${r.price}¢. Acompanhe na Carteira.`);
+        toast(`Combo fechado: você ficou com o ${r.side === 'YES' ? 'Sim' : 'Não'} a ${pc(r.price)}¢. Acompanhe na Carteira.`);
         clearInterval(timer); comboSlip = []; saveSlip(); await refreshMe(); location.hash = '#/carteira';
       } catch (e) { toast(e.message); }
     });
@@ -820,17 +825,17 @@ function pageReset(params) {
 async function pageAdmin() {
   if (!me?.is_admin) { app.innerHTML = '<div class="empty">Apenas administradores.</div>'; return; }
   const render = async () => {
-    const [events, stats, users, disputes, ser] = await Promise.all([api('/events'), api('/admin/stats'), api('/admin/users'), api('/admin/disputes'), api('/series')]);
+    const [events, stats, users, disputes, ser, structs] = await Promise.all([api('/events'), api('/admin/stats'), api('/admin/users'), api('/admin/disputes'), api('/series'), api('/price-structures')]);
     const inAWeek = new Date(Date.now() + 7 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
     app.innerHTML = `
       <h1>Painel do administrador</h1>
       <div class="admin-row" style="margin-bottom:14px"><a class="btn btn-ghost" href="#/admin/taxas">Séries e taxas</a><a class="btn btn-ghost" href="#/admin/parametros">Parâmetros da plataforma</a></div>
       <div class="stats">
-        <div class="card stat"><div class="lbl">Usuários</div><div class="val">${nf(stats.users, 0)}</div></div>
-        <div class="card stat"><div class="lbl">Negócios</div><div class="val">${nf(stats.trades, 0)}</div></div>
-        <div class="card stat"><div class="lbl">Contratos negociados</div><div class="val">${nf(stats.volume, 0)}</div></div>
+        <div class="card stat"><div class="lbl">Usuários</div><div class="val">${nq(stats.users)}</div></div>
+        <div class="card stat"><div class="lbl">Negócios</div><div class="val">${nq(stats.trades)}</div></div>
+        <div class="card stat"><div class="lbl">Contratos negociados</div><div class="val">${nq(stats.volume)}</div></div>
         <div class="card stat"><div class="lbl">Taxas arrecadadas</div><div class="val">${F(stats.fees)}</div></div>
-        <div class="card stat"><div class="lbl">Ordens abertas</div><div class="val">${nf(stats.openOrders, 0)}</div></div>
+        <div class="card stat"><div class="lbl">Ordens abertas</div><div class="val">${nq(stats.openOrders)}</div></div>
       </div>
       <div class="card"><h2>Pausa geral da negociação</h2>
         <p class="muted">${exchange.trading_active === false ? 'A negociação está <b>pausada</b> em toda a plataforma.' : 'A negociação está ativa.'} Pausar cancela as ordens marcadas para cancelar na pausa e bloqueia novas ordens em todos os mercados.</p>
@@ -857,6 +862,8 @@ async function pageAdmin() {
             <div><label for="d">Encerramento</label><input id="d" type="datetime-local" required value="${inAWeek}"></div>
             <div><label for="src">Fonte oficial de resolução</label><input id="src" placeholder="Ex.: IBGE, CBF, INMET"></div>
             <div><label for="rec">Recorrência</label><select id="rec"><option value="none">Nenhuma</option><option value="daily">Diária</option><option value="weekly">Semanal</option></select></div>
+            <div><label for="pst">Grade de preço</label><select id="pst">${structs.map(x => `<option value="${x.id}">${esc(x.label)}</option>`).join('')}</select></div>
+            <div><label class="check"><input type="checkbox" id="frac" checked> Aceita frações de contrato (0,01)</label></div>
             <div><label for="ser">Série (define a taxa)</label><select id="ser"><option value="">Nenhuma: taxa própria</option>${ser.series.map(x => `<option value="${x.id}">${esc(x.title)} (${esc(x.ticker)}) · ×${nf(x.fee_multiplier, 2)}</option>`).join('')}</select></div>
             <div class="ownfee"><label for="tf">Taxa taker (%)</label><input id="tf" type="number" step="0.25" min="0" max="20" value="7"></div>
             <div class="ownfee"><label for="mf">Taxa maker (%)</label><input id="mf" type="number" step="0.25" min="0" max="20" value="0"></div>
@@ -887,6 +894,7 @@ async function pageAdmin() {
             ${m.status === 'open' ? `<button class="btn btn-ghost" data-act="close" data-id="${m.id}">Encerrar</button>
               <button class="btn btn-ghost" data-act="pause" data-v="${m.paused ? 0 : 1}" data-id="${m.id}">${m.paused ? 'Retomar' : 'Pausar'}</button>` : ''}
             <button class="btn btn-ghost" data-act="review" data-v="${m.under_review ? 0 : 1}" data-id="${m.id}">${m.under_review ? 'Tirar de revisão' : 'Em revisão'}</button>
+            ${m.status === 'open' ? `<button class="btn btn-ghost" data-act="structure" data-id="${m.id}" data-cur="${m.price_structure}" data-frac="${m.fractional ? 1 : 0}">Grade: ${esc((structs.find(x => x.id === m.price_structure) || structs[0]).label)}${m.fractional ? ' · frações' : ''}</button>` : ''}
             ${isScalar(m) ? `<button class="btn btn-ghost" data-act="floor" data-id="${m.id}" data-cur="${m.settlement_floor || 0}">Subir piso (${m.settlement_floor || 0}¢)</button>`
               : m.status === 'open' && m.id === e.markets[e.markets.length - 1].id ? `<button class="btn btn-ghost" data-act="strike" data-ev="${e.id}" data-id="${m.id}">+ Resultado/faixa</button>` : ''}
             ${m.status !== 'closed' ? '' : isScalar(m) ? `<input class="sv" type="number" step="any" placeholder="Valor apurado${m.unit ? ' (' + esc(m.unit.trim()) + ')' : ''}" data-sv="${m.id}">
@@ -947,7 +955,8 @@ async function pageAdmin() {
           source: $('#src').value, recurrence: $('#rec').value, taker_fee_rate: +$('#tf').value / 100, maker_fee_rate: +$('#mf').value / 100,
           max_loss_limit: +$('#pl').value, mutually_exclusive: $('#mx').checked, description: $('#desc').value, rules: $('#r').value,
           series_id: $('#ser').value || null, outcomes: single ? [] : rows, initial_price: scalar ? +$('#ip').value : (rows[0]?.price || 50),
-          kind: scalar ? 'scalar' : 'binary', floor_value: $('#fl').value, cap_value: $('#cp').value, unit: $('#un').value } });
+          kind: scalar ? 'scalar' : 'binary', floor_value: $('#fl').value, cap_value: $('#cp').value, unit: $('#un').value,
+          price_structure: $('#pst').value, fractional: $('#frac').checked } });
         toast('Evento criado!'); location.hash = '#/evento/' + r.id;
       } catch (err) { $('#adminErr').textContent = err.message; }
     };
@@ -962,16 +971,26 @@ async function pageAdmin() {
         }
         try {
           if (act === 'close') await api(`/admin/markets/${id}/close`, { method: 'POST' });
+          if (act === 'structure') {
+            const list = structs.map((x, i) => `${i + 1}. ${x.label}`).join('\n');
+            const cur = structs.findIndex(x => x.id === b.dataset.cur) + 1;
+            const v = prompt(`Grade de preço deste mercado (digite o número). Ordens abertas fora da nova grade são canceladas.\n${list}`, String(cur || 1));
+            if (!v) return;
+            const pick = structs[Number(v) - 1]; if (!pick) { toast('Número inválido.'); return; }
+            const frac = confirm('Aceitar frações de contrato (0,01) neste mercado? OK = sim, Cancelar = só contratos inteiros.');
+            const r = await api(`/admin/markets/${id}/structure`, { method: 'POST', body: { price_structure: pick.id, fractional: frac } });
+            toast(`Grade alterada para "${pick.label}"${r.fractional ? ', com frações' : ', só contratos inteiros'}. ${r.cancelled} ordem(ns) cancelada(s).`);
+          }
           if (act === 'floor') {
             const v = prompt(`Novo piso de liquidação em centavos (maior que ${b.dataset.cur}¢). Quem tem Sim recebe a diferença na hora.`);
             if (!v) return;
             const r = await api(`/admin/markets/${id}/floor`, { method: 'POST', body: { settlement_floor: +v } });
-            toast(`Piso agora em ${r.settlement_floor}¢. ${F(r.credited)} Fichas pagas a quem tem Sim; ${r.cancelled} ordem(ns) cancelada(s).`);
+            toast(`Piso agora em ${pc(r.settlement_floor)}¢. ${F(r.credited)} Fichas pagas a quem tem Sim; ${r.cancelled} ordem(ns) cancelada(s).`);
           }
           if (act === 'strike') {
             const title = prompt('Nome do novo resultado ou faixa (ex.: Acima de 20):'); if (!title) return;
-            const price = prompt('Preço inicial do Sim (1 a 99¢):', '10'); if (!price) return;
-            await api(`/admin/events/${b.dataset.ev}/markets`, { method: 'POST', body: { title, price: +price } });
+            const price = prompt('Preço inicial do Sim (0,1 a 99,9¢):', '10'); if (!price) return;
+            await api(`/admin/events/${b.dataset.ev}/markets`, { method: 'POST', body: { title, price: +String(price).replace(',', '.') } });
             toast('Novo resultado criado.');
           }
           const timer = Math.round(Math.max(0, Number($('#stimer')?.value ?? cfg.settlement_timer_seconds / 60)) * 60);

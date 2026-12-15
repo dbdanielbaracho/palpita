@@ -11,7 +11,7 @@
 |---|---|
 | **Nome** | Palpita (nome provisório) |
 | **O que é** | Plataforma de mercados de previsão que reproduz a **lógica de negócio da Kalshi** (livro de ofertas, ordens, taxas, eventos, liquidação), com marca e visual próprios |
-| **Versão atual** | **4.1** — site fechado para convidados (só quem foi convidado cria conta, tudo pede login, fora das buscas); antes disso (4.0): taxas por série com multiplicador, ajuste por evento e mudanças agendadas (como a Kalshi), parâmetros editáveis no painel, login com Google e código por e-mail; antes disso (3.7): regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
+| **Versão atual** | **4.2** — frações de contrato e preços com décimos de centavo, como a Kalshi (grade de preço por mercado); antes disso (4.1): site fechado para convidados (só quem foi convidado cria conta, tudo pede login, fora das buscas); antes disso (4.0): taxas por série com multiplicador, ajuste por evento e mudanças agendadas (como a Kalshi), parâmetros editáveis no painel, login com Google e código por e-mail; antes disso (3.7): regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
 | **Moeda** | Somente **Fichas virtuais**: não podem ser compradas nem trocadas por dinheiro ou prêmios |
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (**público** hoje; tornar privado é decisão do dono, nas configurações do repositório no GitHub) |
@@ -32,8 +32,30 @@
 
 ### 2.1 Contratos
 - Cada **mercado** é uma pergunta Sim/Não. O contrato vencedor paga **100¢ (1 Ficha)**; o perdedor, **0¢**.
-- O preço vai de **1¢ a 99¢** e representa a probabilidade.
-- Os valores são guardados em **centavos de Ficha** (números inteiros), sem arredondamentos escondidos.
+- O preço vai de **1¢ a 99¢** e representa a probabilidade. Mercados com grade de décimo de centavo aceitam de **0,1¢ a 99,9¢** (seção 2.1.1).
+- Saldos, garantias e taxas são guardados em **centavos de Ficha** (números inteiros). Quantidades têm até 2 casas decimais e preços até 1 casa decimal.
+
+### 2.1.1 Frações de contrato e grade de preço (v4.2, como a Kalshi)
+- **Frações:** como na Kalshi (`count_fp`), dá para negociar de 0,01 em 0,01 contrato. O admin pode desligar as frações num mercado; aí só contratos inteiros.
+- **Arredondamento (regra da Kalshi para varejo):** o custo exato de cada execução é calculado em milésimos de centavo. Quem paga, paga o centavo de cima; a sobra fica guardada na própria ordem e, quando soma 1 centavo inteiro, volta para o saldo. Quem recebe, recebe o centavo de baixo. Exemplo: 0,5 contrato a 67¢ custa 33,5¢; a primeira metade cobra 34¢ e guarda 0,5¢; a segunda metade cobra 34¢ e devolve 1¢; no fim, 1 contrato custou exatamente 67¢.
+- **Grade de preço (`price_level_structure` da Kalshi):** cada mercado tem uma grade, escolhida pelo admin ao criar o evento ou depois, no botão "Grade". Faixas: 0 a 10¢, 10 a 90¢ e 90 a 100¢.
+
+| Grade | Passo nas pontas | Passo no meio |
+|---|---|---|
+| `linear_cent` (padrão) | 1¢ | 1¢ |
+| `deci_cent` | 0,1¢ | 0,1¢ |
+| `tapered_deci_cent` | 0,1¢ | 1¢ |
+| `center_whole_edge_half_cent` | 0,5¢ | 1¢ |
+| `center_whole_edge_quint_cent` | 0,2¢ | 1¢ |
+| `center_half_edge_half_cent` | 0,5¢ | 0,5¢ |
+| `center_half_edge_quint_cent` | 0,2¢ | 0,5¢ |
+| `center_half_edge_deci_cent` | 0,1¢ | 0,5¢ |
+| `center_quint_edge_quint_cent` | 0,2¢ | 0,2¢ |
+| `center_quint_edge_deci_cent` | 0,1¢ | 0,2¢ |
+
+- **Mudar a grade** cancela as ordens abertas que ficaram fora dela (motivo `tick_size_change`, como na Kalshi), devolve a garantia e avisa o dono da ordem.
+- As grades de centésimo de centavo da Kalshi (0,01¢) não foram incluídas.
+- Combos e pedidos de cotação de combo continuam com contratos inteiros e preço em centavos inteiros.
 
 ### 2.2 Livro de ofertas (CLOB)
 - Só existem **ordens de compra de Sim** e **ordens de compra de Não**.
@@ -208,10 +230,11 @@ Valores que antes estavam fixos no código agora ficam na tabela `settings` e mu
 | Rendimento pago pelo banco parceiro | Rendimento em Fichas, criado pela plataforma | Não há banco nem dinheiro |
 | O formador confirma a cotação aceita em até 3 s e a execução sai 1 s depois | Cotações firmes: fecha no aceite | Ninguém confirma em 3 s pela tela; quem cota pode retirar antes do aceite |
 
-**Ainda diferente** (exigiria mudar a unidade básica do sistema, com risco alto para pouco ganho):
+**Ainda diferente:**
 | Kalshi | Palpita |
 |---|---|
-| Alguns mercados aceitam **frações de contrato** e preços com **décimos de centavo** | Contratos inteiros e preço de 1 em 1¢ (o padrão da maioria dos mercados da Kalshi) |
+| Grades com centésimo de centavo (0,01¢) | Só grades até 0,1¢ (seção 2.1.1) |
+| Combos e RFQ com frações | Combos com contratos inteiros e centavos inteiros |
 | Margem para institucionais, contratos perpétuos, RFQ para lotes grandes | Não existem (produtos institucionais) |
 
 **Funcionalidades da Kalshi que o Palpita ainda não tem** (lista para decidir depois; nada disso foi construído):
@@ -224,7 +247,7 @@ Valores que antes estavam fixos no código agora ficam na tabela `settings` e mu
 | **Limites de liquidação** e mercados com faixas criadas sob demanda | **Feito na v3.6** (piso de liquidação em escalares; novo resultado ou faixa num evento aberto) |
 | Vários formadores cotando o mesmo combo (RFQ aberto) | **Feito na v3.7** (qualquer participante cota; quem pede escolhe a cotação e o lado) |
 | **Pausa geral da bolsa** (manutenção) | **Feito na v3.2** (com horário previsto de volta) |
-| Frações de contrato e décimos de centavo | Contratos inteiros, 1¢ |
+| Frações de contrato e décimos de centavo | **Feito na v4.2** (frações de 0,01 contrato e 10 grades de preço; seção 2.1.1) |
 
 **Não copiado:** dinheiro real, depósitos e saques, verificação de identidade (KYC) e câmara de compensação regulada. Tudo isso só existe com dinheiro real e autorização legal.
 
@@ -295,11 +318,12 @@ palpita/
 ### Banco de dados (criado/migrado automaticamente ao iniciar)
 | Tabela | Conteúdo |
 |---|---|
+| `markets.price_structure`, `markets.fractional`, `orders.rounding_acc` | grade de preço, frações ligadas e sobra de arredondamento da ordem em milésimos de centavo (v13); quantidades viraram `NUMERIC(14,2)` e preços `NUMERIC(6,1)`; cópia das tabelas de antes em `backup_v41_*` |
 | `rfqs`, `rfq_quotes` | pedidos de cotação de combo e as cotações de cada formador (v9); `combos` ganhou `rfq_id` e `fee_payer` |
 | `markets.settlement_floor` | piso de liquidação (v8) |
 | `disputes` | contestações de resultado (v7); `markets` ganhou `determined_at` e `settle_after` |
 | `order_groups`, `order_group_fills` | grupos de ordens e as execuções dos últimos 15 segundos (v6) |
-| `meta` | versão do esquema (atual: 9); também guarda a pausa geral (`trading_paused`, `trading_resume_at`) e a lista de convidados (`signup_allowlist`) |
+| `meta` | versão do esquema (atual: 13); também guarda a pausa geral (`trading_paused`, `trading_resume_at`) e a lista de convidados (`signup_allowlist`) |
 | `users` | nome, e-mail, hash da senha, saldo (centavos), admin, robô |
 | `api_keys` | hash da chave, prefixo, último uso |
 | `events` | título, descrição, categoria, exclusivo |
@@ -317,7 +341,7 @@ palpita/
 | `combo_quotes` | cotações de combo (compra e venda), validade de 15 s, uso único |
 | `combos` | combos: quem tem o Sim (`user_id`) e quem tem o Não (`maker_id`), pernas, contratos, preço do Sim, taxa e quem a pagou, situação (aberto, acertou, errou, vendido, desfeito) e pagamento |
 
-**Migrações:** v1→v2 recriou o banco (estrutura incompatível). **v4→v5 só acrescenta** a coluna `bot_fair` (preço justo do formador). **v3→v4 só acrescenta**: opções de ordem (validade, vencimento, só maker, só reduzir, custo máximo, id do cliente, autonegociação, cancelar ao pausar), taxa acumulada por ordem, motivo do cancelamento, limite por perda máxima, rendimento e combos. **v2→v3 também só acrescenta** colunas e tabelas, sem apagar nada: tipo de mercado, piso/teto/unidade, valor apurado, pagamento do Sim, bônus, redefinição de senha e favoritos. Também cria o mercado escalar de exemplo da Selic, uma única vez.
+**Migrações:** **v12→v13 (v4.2)** muda quantidades e preços para números decimais sem mudar nenhum valor: antes de mudar, copia as tabelas para `backup_v41_*`, confere os totais (saldos, garantias, contratos e custos das posições, negócios e volume) antes e depois e desfaz tudo se algo não bater. v1→v2 recriou o banco (estrutura incompatível). **v4→v5 só acrescenta** a coluna `bot_fair` (preço justo do formador). **v3→v4 só acrescenta**: opções de ordem (validade, vencimento, só maker, só reduzir, custo máximo, id do cliente, autonegociação, cancelar ao pausar), taxa acumulada por ordem, motivo do cancelamento, limite por perda máxima, rendimento e combos. **v2→v3 também só acrescenta** colunas e tabelas, sem apagar nada: tipo de mercado, piso/teto/unidade, valor apurado, pagamento do Sim, bônus, redefinição de senha e favoritos. Também cria o mercado escalar de exemplo da Selic, uma única vez.
 
 ### API
 | Método | Rota | Descrição |
@@ -328,6 +352,8 @@ palpita/
 | POST | `/api/events/:id/comments` | comentar |
 | GET | `/api/markets/:id` | mercado, livro, histórico, negócios, posição e ordens do usuário |
 | GET | `/api/markets/:id/book` | livro de ofertas |
+| GET | `/api/price-structures` | grades de preço disponíveis (v4.2) |
+| POST | `/api/admin/markets/:id/structure` | muda a grade e as frações de um mercado; cancela ordens fora da grade (v4.2) |
 | GET | `/api/markets/:id/quote` | prévia de ordem (`side`, `action`, `type`, `price`, `qty`) |
 | POST | `/api/orders` | `{marketId, side: YES/NO, action: BUY/SELL, type: limit/market, price, qty}` |
 | GET | `/api/orders?status=open\|filled\|cancelled` | suas ordens |
@@ -428,6 +454,9 @@ palpita/
 
 ## 7. Testes realizados
 
+### v4.2 (15/12/2026): frações e décimos de centavo, 57 + 6 + 12 testes automáticos, todos passando
+Novos: meia ordem guarda meio centavo e devolve 1¢ na segunda metade (1 contrato a 67¢ custa 67¢); compras de 0,5 contrato com taxa; liquidação de posição montada com frações; mercado em centavo inteiro recusa 50,5¢; grade `deci_cent` aceita 50,5¢ e recusa 50,55¢; livro mostra 50,5¢; voltar para centavo inteiro cancela a ordem e devolve a garantia; mercado sem frações recusa 1,5 contrato; lista de grades. **Migração testada num banco da v4.1 com dados:** totais iguais antes e depois, cópia `backup_v41_*` criada, e negociação com frações funcionando depois.
+
 ### v4.1 (15/12/2026): site fechado, 53 + 6 + 12 testes automáticos (motor, login e taxas), todos passando
 Novos: cadastro de quem não foi convidado recusado; admin salva convidados; sem login, eventos, mercado, ranking e tempo real respondem 401; `/api/me` informa que o site é fechado; só admin vê a lista; página com `noindex` e `robots.txt` bloqueando; quem entrou continua usando tudo; Google não cria conta de quem não foi convidado.
 
@@ -525,7 +554,8 @@ Concluído nas v3.2 a v3.7: ~~pausa geral~~, ~~ordens em lote~~, ~~grupos de ord
 - [ ] **Varredura de segurança StackHawk:** criar conta e fornecer a chave
 
 **Opcionais (melhorias futuras):**
-- [ ] Frações de contrato e décimos de centavo (a Kalshi tem em alguns mercados; mudaria a unidade de todo o sistema)
+- [x] ~~Frações de contrato e décimos de centavo~~: feito na v4.2
+- [ ] Grades de centésimo de centavo e frações em combos
 - [ ] WebSocket com livro completo para robôs de alta frequência (hoje: SSE + API REST)
 - [ ] Velas (candles) no gráfico
 
@@ -540,6 +570,7 @@ Concluído nas v3.2 a v3.7: ~~pausa geral~~, ~~ordens em lote~~, ~~grupos de ord
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 | 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
+| 15/12/2026 | **4.2** | **Frações de contrato e décimos de centavo, como a Kalshi:** quantidades de 0,01 em 0,01 contrato, 10 grades de preço por mercado (botão "Grade" no Admin), arredondamento de varejo da Kalshi com sobra guardada na ordem e devolvida em centavos inteiros, cancelamento `tick_size_change` ao mudar a grade. Migração v12→v13 com cópia das tabelas e conferência dos totais. O backup do Railway não foi possível (só no plano Pro). 57 + 6 + 12 testes. |
 | 15/12/2026 | **4.1** | **Site fechado, a pedido do dono:** tudo pede login (API e tempo real), só convidados criam conta (Admin → Convidados; vale também para o "Continuar com Google"), contas existentes continuam entrando, fora das buscas (`noindex` e `robots.txt`). `PUBLIC_SITE=true` reabre. 53 testes. |
 | 15/12/2026 | **4.0** | **Taxas parametrizadas como na Kalshi e parâmetros no painel:** séries com tipo de taxa e multiplicador, ajuste por evento, mudanças de taxa imediatas ou agendadas (aplicadas sozinhas pelo agendador, com histórico e cancelamento), garantia de maker completada ou ordem cancelada quando a taxa sobe, novas telas "Séries e taxas" e "Parâmetros", API `/api/series`, `/api/series/fee_changes`, `/api/events/fee_changes`, `/api/config`. Fichas iniciais por conta. Migração v11→v12 sem perda de dados (eventos atuais ficam sem série e mantêm suas taxas). 52 + 6 + 12 testes. |
 | 15/12/2026 | **3.9.1** | **Decisão do dono: login rápido só com Google.** O "Continuar com Apple" foi retirado (exigiria Apple Developer pago). Continuam: Google e e-mail com senha + código de acesso. |

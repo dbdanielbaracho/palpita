@@ -6,6 +6,7 @@ const jwt = require('jsonwebtoken');
 const cookieParser = require('cookie-parser');
 const { pool, init } = require('./db');
 const engine = require('./engine');
+const U = require('./units');
 const bot = require('./bot');
 const settings = require('./settings');
 
@@ -44,6 +45,8 @@ app.get('/vendor/chart.js', (req, res) => res.sendFile(path.join(__dirname, 'nod
 const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const int = v => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : null; };
+// Número decimal (quantidade com até 2 casas, preço com até 1 casa). Aceita vírgula. Vazio → null.
+const num = v => { if (v === undefined || v === null || v === '') return null; const n = Number(String(v).replace(',', '.')); return Number.isFinite(n) ? n : NaN; };
 
 async function tx(fn) {
   const client = await pool.connect();
@@ -430,7 +433,7 @@ app.delete('/api/keys/:id', auth, wrap(async (req, res) => {
 // ---------- mercados e eventos ----------
 function bestPrices(book) {
   const bid = book.yes[0]?.price ?? null;                     // melhor compra de SIM
-  const ask = book.no[0] ? 100 - book.no[0].price : null;     // melhor venda de SIM (= 100 − melhor compra de NÃO)
+  const ask = book.no[0] ? U.comp(book.no[0].price) : null;    // melhor venda de SIM (= 100 − melhor compra de NÃO)
   return { bid, ask };
 }
 function marketStatus(m) {
@@ -439,14 +442,14 @@ function marketStatus(m) {
 }
 function chance(m, bid, ask) {
   if (['settled', 'determined', 'disputed', 'amended'].includes(m.status)) return m.yes_payout ?? (m.outcome === 'YES' ? 100 : 0);
-  if (bid != null && ask != null && ask - bid <= 10) return Math.round((bid + ask) / 2);
+  if (bid != null && ask != null && ask - bid <= 10) return U.p1((bid + ask) / 2);
   return m.last_price ?? m.initial_price;
 }
 async function booksFor(ids) {
   const map = new Map(ids.map(id => [id, { yes: [], no: [] }]));
   if (!ids.length) return map;
   const { rows } = await pool.query(
-    `SELECT market_id, side, price, SUM(remaining)::int AS qty FROM orders WHERE market_id = ANY($1) AND status='open'
+    `SELECT market_id, side, price, SUM(remaining)::float8 AS qty FROM orders WHERE market_id = ANY($1) AND status='open'
      GROUP BY market_id, side, price ORDER BY price DESC`, [ids]);
   for (const r of rows) map.get(r.market_id)[r.side === 'YES' ? 'yes' : 'no'].push({ price: r.price, qty: r.qty });
   return map;
@@ -461,6 +464,8 @@ function marketView(m, book) {
     recurrence: m.recurrence, settled_at: m.settled_at,
     kind: m.kind || 'binary', floor_value: m.floor_value, cap_value: m.cap_value, unit: m.unit || '',
     settle_value: m.settle_value, yes_payout: m.yes_payout, settlement_floor: m.settlement_floor || 0, determined_at: m.determined_at, settle_after: m.settle_after,
+    price_structure: U.structureOf(m), fractional: m.fractional !== false, tick: U.minTick(U.structureOf(m)),
+    price_ranges: U.STRUCTURES[U.structureOf(m)].bands.map(([start, end, step]) => ({ start, end, step })),
   };
 }
 
@@ -572,8 +577,8 @@ app.get('/api/markets/:id/book', wrap(async (req, res) => res.json(await engine.
 app.get('/api/markets/:id/quote', wrap(async (req, res) => {
   const user = await currentUser(req);
   let side = req.query.side === 'NO' ? 'NO' : 'YES';
-  let price = int(req.query.price);
-  if (req.query.action === 'SELL') { side = side === 'YES' ? 'NO' : 'YES'; if (price != null) price = 100 - price; }
+  let price = num(req.query.price);
+  if (req.query.action === 'SELL') { side = side === 'YES' ? 'NO' : 'YES'; if (price != null && !isNaN(price)) price = U.comp(price); }
   const q = await engine.quote(pool, { userId: user?.id, marketId: int(req.params.id), side, price, qty: req.query.qty,
     type: req.query.type === 'market' ? 'market' : 'limit' });
   res.json(q);
@@ -596,8 +601,8 @@ async function placeFromBody(userId, b) {
   let side = b.side === 'NO' ? 'NO' : b.side === 'YES' ? 'YES' : null;
   const action = b.action === 'SELL' ? 'SELL' : 'BUY';
   const type = b.type === 'market' ? 'market' : 'limit';
-  let price = int(b.price);
-  const qty = int(b.qty);
+  let price = num(b.price);
+  const qty = num(b.qty);
   if (!side) throw new HttpError(400, 'Escolha Sim ou Não.');
   const result = await tx(async client => {
     if (action === 'SELL') {
@@ -605,11 +610,12 @@ async function placeFromBody(userId, b) {
       const pos = (await client.query('SELECT yes_qty, no_qty FROM positions WHERE user_id=$1 AND market_id=$2', [userId, marketId])).rows[0];
       const held = pos ? (side === 'YES' ? pos.yes_qty : pos.no_qty) : 0;
       const committed = (await client.query(
-        `SELECT COALESCE(SUM(covered_remaining),0)::int AS c FROM orders WHERE user_id=$1 AND market_id=$2 AND side=$3 AND status='open'`,
+        `SELECT COALESCE(SUM(covered_remaining),0)::float8 AS c FROM orders WHERE user_id=$1 AND market_id=$2 AND side=$3 AND status='open'`,
         [userId, marketId, side === 'YES' ? 'NO' : 'YES'])).rows[0].c;
-      if (!qty || (qty > held - committed && !b.reduce_only)) throw new HttpError(400, `Você pode vender no máximo ${Math.max(0, held - committed)} contratos de ${side === 'YES' ? 'Sim' : 'Não'}.`);
+      const can = Math.max(0, U.q2(held - committed));
+      if (!qty || (qty > can + 1e-9 && !b.reduce_only)) throw new HttpError(400, `Você pode vender no máximo ${U.br(can)} contratos de ${side === 'YES' ? 'Sim' : 'Não'}.`);
       side = side === 'YES' ? 'NO' : 'YES';
-      if (price != null) price = 100 - price;
+      if (price != null && !isNaN(price)) price = U.comp(price);
     }
     return engine.placeOrder(client, { userId, marketId, side, price, qty, type,
       tif: b.tif, expiresAt: b.expires_at || null, postOnly: b.post_only, reduceOnly: b.reduce_only,
@@ -716,10 +722,10 @@ app.get('/api/portfolio', auth, wrap(async (req, res) => {
     const qty = side === 'YES' ? p.yes_qty : p.no_qty;
     const cost = side === 'YES' ? p.yes_cost : p.no_cost;
     const fl = side === 'YES' && mv.kind === 'scalar' ? (mv.settlement_floor || 0) : 0; // piso já pago ao dono do Sim
-    const price = side === 'YES' ? Math.max(0, mv.chance - fl) : 100 - mv.chance;
-    const value = qty * price;
+    const price = side === 'YES' ? Math.max(0, U.p1(mv.chance - fl)) : U.comp(mv.chance);
+    const value = U.costDown(qty, price);
     return { market_id: p.market_id, event_id: p.event_id, title: p.title, event_title: p.event_title, status: mv.status,
-      side, qty, cost, avg: cost / qty, price, value, pnl: value - cost, payout: qty * (100 - fl) };
+      side, qty, cost, avg: cost / qty, price, value, pnl: value - cost, payout: U.costDown(qty, 100 - fl) };
   });
   const reserved = (await pool.query(`SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND status='open'`, [req.user.id])).rows[0].r;
   const trades = (await pool.query(
@@ -757,7 +763,7 @@ app.get('/api/leaderboard', wrap(async (req, res) => {
   for (const p of pos) {
     const c = marketView(p, books.get(p.id)).chance;
     const fl = p.kind === 'scalar' ? (p.settlement_floor || 0) : 0;
-    val[p.user_id] = (val[p.user_id] || 0) + p.yes_qty * Math.max(0, c - fl) + p.no_qty * (100 - c);
+    val[p.user_id] = (val[p.user_id] || 0) + U.costDown(p.yes_qty, Math.max(0, U.p1(c - fl))) + U.costDown(p.no_qty, U.comp(c));
   }
   const resv = Object.fromEntries(reserved.map(r => [r.user_id, r.r]));
   const list = users.map(u => ({ name: u.name, bonus: u.bonus, start: Number(u.start_balance), total: u.balance + (resv[u.id] || 0) + (val[u.id] || 0) + (comboVal.get(u.id) || 0) }))
@@ -1077,7 +1083,7 @@ async function portfolioValueAll() {
   const val = new Map();
   for (const p of pos) {
     const v = ch.get(p.market_id).view, c = v.chance, fl = v.kind === 'scalar' ? (v.settlement_floor || 0) : 0;
-    val.set(p.user_id, (val.get(p.user_id) || 0) + p.yes_qty * Math.max(0, c - fl) + p.no_qty * (100 - c));
+    val.set(p.user_id, (val.get(p.user_id) || 0) + U.costDown(p.yes_qty, Math.max(0, U.p1(c - fl))) + U.costDown(p.no_qty, U.comp(c)));
   }
   const cv = await comboValuesByUser();
   return users.map(u => ({ id: u.id, value: u.balance + (resv.get(u.id) || 0) + (val.get(u.id) || 0) + (cv.get(u.id) || 0) }));
@@ -1149,6 +1155,9 @@ app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
   const taker = Math.min(0.2, Math.max(0, Number(b.taker_fee_rate ?? 0.07)));
   const maker = Math.min(0.2, Math.max(0, Number(b.maker_fee_rate ?? 0)));
   const limit = Math.min(10000000, Math.max(1, int(b.position_limit) || 25000));
+  const structure = b.price_structure ? String(b.price_structure) : U.DEFAULT_STRUCTURE;
+  if (!U.STRUCTURES[structure]) throw new HttpError(400, 'Estrutura de preço desconhecida.');
+  const fractional = b.fractional === undefined ? true : !!b.fractional;
   const maxLoss = Math.round(Math.min(1e9, Math.max(1, Number(b.max_loss_limit) || P('default_max_loss') / 100)) * 100); // em Fichas → centavos
   const recurrence = ['daily', 'weekly'].includes(b.recurrence) ? b.recurrence : 'none';
   const seriesId = b.series_id ? int(b.series_id) : null;
@@ -1158,16 +1167,17 @@ app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
       [title, String(b.description || '').slice(0, 3000), category, exclusive, seriesId]);
     let sort = 0;
     for (const o of list) {
-      const p = Math.min(97, Math.max(3, int(o.price) || 50));
+      let p = Math.min(97, Math.max(3, num(o.price) || 50));
+      if (!U.isPrice(p, structure)) p = Math.round(p);   // preço inicial fora da grade: arredonda para o centavo
       const mTitle = String(o.title).trim().slice(0, 200);
       const unit = String(b.unit || '').slice(0, 20);
       const rules = String(b.rules || '').trim() || (kind === 'scalar'
         ? `Cada contrato de SIM paga (valor − ${floor}) ÷ (${cap} − ${floor}) × 100¢, limitado entre 0¢ e 100¢; cada NÃO paga o restante.`
         : outcomes.length ? `Resolve como SIM se o resultado for "${mTitle}".` : 'Resolve como SIM se o evento acontecer.');
       const m = await client.query(
-        `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, floor_value, cap_value, unit, max_loss_limit)
-         VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
-        [ev.rows[0].id, mTitle, rules.slice(0, 3000), String(b.source || '').slice(0, 300), closeAt, p, taker, maker, limit, recurrence, sort++, kind, floor, cap, unit, maxLoss]);
+        `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, floor_value, cap_value, unit, max_loss_limit, price_structure, fractional)
+         VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id`,
+        [ev.rows[0].id, mTitle, rules.slice(0, 3000), String(b.source || '').slice(0, 300), closeAt, p, taker, maker, limit, recurrence, sort++, kind, floor, cap, unit, maxLoss, structure, fractional]);
       await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [m.rows[0].id, p]);
     }
     if (seriesId) await engine.refreshEventFees(client, ev.rows[0].id); // com série, a taxa vem da série (as digitadas são ignoradas)
@@ -1293,6 +1303,34 @@ app.post('/api/admin/markets/:id/review', auth, adminOnly, wrap(async (req, res)
   await pool.query('UPDATE markets SET under_review=$2 WHERE id=$1', [id, !!req.body.under_review]);
   broadcast({ type: 'market', id }); res.json({ ok: true });
 }));
+// Estrutura de preço e frações de um mercado (como o price_level_structure e o fractional_trading_enabled da Kalshi).
+// Ordens abertas que ficariam fora da nova grade (ou fracionadas, se as frações forem desligadas) são canceladas.
+app.get('/api/price-structures', (req, res) => res.json(Object.entries(U.STRUCTURES).map(([id, s]) => ({ id, label: s.label,
+  price_ranges: s.bands.map(([start, end, step]) => ({ start, end, step })) }))));
+app.post('/api/admin/markets/:id/structure', auth, adminOnly, wrap(async (req, res) => {
+  const id = int(req.params.id);
+  const structure = String(req.body.price_structure || '');
+  if (!U.STRUCTURES[structure]) throw new HttpError(400, 'Estrutura de preço desconhecida.');
+  const fractional = req.body.fractional === undefined ? null : !!req.body.fractional;
+  const r = await tx(async client => {
+    await engine.lock(client);
+    const m = (await client.query('SELECT * FROM markets WHERE id=$1', [id])).rows[0];
+    if (!m) throw new HttpError(404, 'Mercado não encontrado.');
+    const frac = fractional === null ? m.fractional !== false : fractional;
+    await client.query('UPDATE markets SET price_structure=$2, fractional=$3 WHERE id=$1', [id, structure, frac]);
+    const open = (await client.query(`SELECT * FROM orders WHERE market_id=$1 AND status='open'`, [id])).rows;
+    let cancelled = 0;
+    for (const o of open) {
+      if (U.isPrice(o.price, structure) && (frac || U.isQty(o.remaining, false))) continue;
+      if (o.reserved > 0) await engine.moveBalance(client, o.user_id, o.reserved);
+      await client.query(`UPDATE orders SET status='cancelled', reserved=0, cancel_reason='tick_size_change', updated_at=NOW() WHERE id=$1`, [o.id]);
+      await engine.notify(client, o.user_id, `Sua ordem em "${m.title}" foi cancelada: a grade de preço do mercado mudou.`, `#/mercado/${id}`);
+      cancelled++;
+    }
+    return { price_structure: structure, fractional: frac, cancelled };
+  });
+  broadcast({ type: 'market', id }); res.json({ ok: true, ...r });
+}));
 app.post('/api/admin/markets/:id/floor', auth, adminOnly, wrap(async (req, res) => {
   const r = await tx(client => engine.raiseFloor(client, int(req.params.id), req.body.settlement_floor));
   if (BOT_ENABLED) scheduleBot(int(req.params.id));
@@ -1302,9 +1340,9 @@ app.post('/api/admin/markets/:id/floor', auth, adminOnly, wrap(async (req, res) 
 app.post('/api/admin/events/:id/markets', auth, adminOnly, wrap(async (req, res) => {
   const evId = int(req.params.id);
   const title = String(req.body.title || '').trim().slice(0, 200);
-  const price = int(req.body.price ?? 50);
+  const price = num(req.body.price ?? 50);
   if (!title) throw new HttpError(400, 'Dê um nome ao novo resultado ou faixa.');
-  if (!Number.isInteger(price) || price < 1 || price > 99) throw new HttpError(400, 'Preço inicial de 1¢ a 99¢.');
+  if (!U.isPrice(price, U.STRUCTURES[req.body.price_structure] ? req.body.price_structure : 'deci_cent')) throw new HttpError(400, 'Preço inicial de 0,1¢ a 99,9¢.');
   const id = await tx(async client => {
     await engine.lock(client);
     const ev = (await client.query('SELECT * FROM events WHERE id=$1', [evId])).rows[0];
@@ -1318,9 +1356,9 @@ app.post('/api/admin/events/:id/markets', auth, adminOnly, wrap(async (req, res)
     if (new Date(base.close_at) <= new Date()) throw new HttpError(400, 'Este evento já encerrou.');
     const rules = String(req.body.rules || '').trim() || `Resolve como SIM se o resultado for "${title}".`;
     const nm = await client.query(
-      `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, max_loss_limit)
-       VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,'binary',$12) RETURNING id`,
-      [evId, title, rules, base.source, base.close_at, price, base.taker_fee_rate, base.maker_fee_rate, base.position_limit, base.recurrence, (base.sort || 0) + 1, base.max_loss_limit]);
+      `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, max_loss_limit, price_structure, fractional)
+       VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,'binary',$12,$13,$14) RETURNING id`,
+      [evId, title, rules, base.source, base.close_at, price, base.taker_fee_rate, base.maker_fee_rate, base.position_limit, base.recurrence, (base.sort || 0) + 1, base.max_loss_limit, U.structureOf(base), base.fractional !== false]);
     await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [nm.rows[0].id, price]);
     await engine.refreshEventFees(client, evId);
     return nm.rows[0].id;
@@ -1456,9 +1494,9 @@ async function scheduler() {
           const siblings = (await client.query('SELECT * FROM markets WHERE event_id=$1 ORDER BY sort', [ev.id])).rows;
           for (const s of siblings) {
             const nm = await client.query(
-              `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, floor_value, cap_value, unit, max_loss_limit)
+              `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, floor_value, cap_value, unit, max_loss_limit, price_structure, fractional)
                VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
-              [ne.rows[0].id, s.title, s.rules, s.source, next, s.initial_price, s.taker_fee_rate, s.maker_fee_rate, s.position_limit, s.recurrence, s.sort, s.kind, s.floor_value, s.cap_value, s.unit, s.max_loss_limit]);
+              [ne.rows[0].id, s.title, s.rules, s.source, next, s.initial_price, s.taker_fee_rate, s.maker_fee_rate, s.position_limit, s.recurrence, s.sort, s.kind, s.floor_value, s.cap_value, s.unit, s.max_loss_limit, U.structureOf(s), s.fractional !== false]);
             await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [nm.rows[0].id, s.initial_price]);
           }
           await engine.refreshEventFees(client, ne.rows[0].id); // a nova edição usa a taxa que vale hoje na série
@@ -1471,7 +1509,7 @@ async function scheduler() {
 
 init().then(async () => {
   await settings.load(pool);
-  app.listen(PORT, () => console.log(`Palpita v4.1 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v4.2 rodando na porta ${PORT}`));
   setInterval(scheduler, Number(process.env.SCHEDULER_MS) || 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

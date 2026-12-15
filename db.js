@@ -4,13 +4,14 @@ const { Pool, types } = require('pg');
 const crypto = require('crypto');
 
 types.setTypeParser(20, v => parseInt(v, 10)); // BIGINT -> number
+types.setTypeParser(1700, v => parseFloat(v));  // NUMERIC -> number (v4.2: frações de contrato e décimos de centavo)
 
 const connectionString = process.env.DATABASE_URL;
 if (!connectionString) { console.error('DATABASE_URL não definida.'); process.exit(1); }
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 12;
+const SCHEMA_VERSION = 13;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -400,6 +401,73 @@ ALTER TABLE combos ADD COLUMN IF NOT EXISTS fee_payer INT;   -- quem pagou a tax
 CREATE INDEX IF NOT EXISTS idx_combos_maker ON combos(maker_id, status);
 `;
 
+// v4.2: frações de contrato (0,01) e preços com décimo de centavo (0,1¢), como na Kalshi.
+// Quantidades viram NUMERIC(14,2) e preços NUMERIC(6,1). Os valores guardados não mudam (5 contratos continuam 5,
+// 42¢ continua 42¢); dinheiro continua em centavos inteiros. Antes de mudar, cada tabela afetada é copiada para
+// uma tabela backup_v41_* no próprio banco, e os totais são conferidos antes e depois: se algo não bater, nada muda.
+const V13_QTY = {
+  markets: ['volume', 'position_limit'], orders: ['qty', 'remaining', 'covered_remaining'], positions: ['yes_qty', 'no_qty'],
+  trades: ['qty'], settlements: ['yes_qty', 'no_qty'], order_groups: ['contracts_limit'], order_group_fills: ['qty'],
+  combo_quotes: ['qty'], combos: ['qty'], rfqs: ['qty'],
+};
+const V13_PRICE = {
+  markets: ['initial_price', 'last_price', 'bot_fair', 'yes_payout', 'settlement_floor'], orders: ['price'], trades: ['yes_price'],
+  price_history: ['price'], combo_quotes: ['price'], combos: ['price'], rfq_quotes: ['yes_bid', 'no_bid'],
+};
+// Dinheiro e saldos (não mudam de tipo, mas são conferidos antes e depois)
+const V13_MONEY = {
+  users: ['balance'], orders: ['reserved', 'fee_charged'], positions: ['yes_cost', 'no_cost', 'realized', 'fees_paid'],
+  trades: ['taker_fee', 'maker_fee'], settlements: ['payout'], combos: ['fee', 'payout'],
+};
+const V13_BACKUP = ['users', 'markets', 'orders', 'positions', 'trades', 'settlements', 'combos', 'combo_quotes', 'rfqs', 'rfq_quotes',
+  'order_groups', 'order_group_fills'];
+
+async function v13Totals(client, groups) {
+  const out = {};
+  for (const g of groups) for (const [t, cols] of Object.entries(g)) {
+    const r = (await client.query(`SELECT COUNT(*)::text AS n, ${cols.map(c => `COALESCE(SUM(${c}),0)::text AS "${c}"`).join(', ')} FROM ${t}`)).rows[0];
+    for (const c of cols) out[`${t}.${c}`] = r[c];
+    out[`${t}.linhas`] = r.n;
+  }
+  return out;
+}
+
+async function migrateV13(current) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const types = (await client.query(
+      `SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema='public'`)).rows;
+    const typeOf = (t, c) => types.find(r => r.table_name === t && r.column_name === c)?.data_type;
+    const todo = [];
+    for (const [t, cols] of Object.entries(V13_QTY)) for (const c of cols) if (typeOf(t, c) && typeOf(t, c) !== 'numeric') todo.push([t, c, 'NUMERIC(14,2)']);
+    for (const [t, cols] of Object.entries(V13_PRICE)) for (const c of cols) if (typeOf(t, c) && typeOf(t, c) !== 'numeric') todo.push([t, c, 'NUMERIC(6,1)']);
+    if (todo.length) {
+      const groups = [V13_QTY, V13_PRICE, V13_MONEY];
+      const before = await v13Totals(client, groups);
+      for (const t of current > 0 ? V13_BACKUP : []) {
+        const exists = (await client.query('SELECT to_regclass($1) AS r', [`public.backup_v41_${t}`])).rows[0].r;
+        if (!exists) await client.query(`CREATE TABLE backup_v41_${t} AS SELECT * FROM ${t}`);
+      }
+      for (const [t, c, ty] of todo) await client.query(`ALTER TABLE ${t} ALTER COLUMN ${c} TYPE ${ty} USING ${c}::numeric`);
+      const after = await v13Totals(client, groups);
+      const diff = Object.keys(before).filter(k => Number(before[k]) !== Number(after[k]));
+      if (diff.length) throw new Error('Migração v4.2: totais diferentes depois da mudança: ' + diff.map(k => `${k} ${before[k]} -> ${after[k]}`).join('; '));
+      const show = k => `${k}=${after[k]}`;
+      console.log(`Migração v4.2 conferida (${todo.length} colunas convertidas, cópia em backup_v41_*): ` +
+        ['users.linhas', 'users.balance', 'orders.reserved', 'positions.linhas', 'positions.yes_qty', 'positions.no_qty',
+         'positions.yes_cost', 'positions.no_cost', 'orders.remaining', 'trades.qty', 'markets.volume'].map(show).join(', ') + '. Antes e depois iguais.');
+    }
+    await client.query(`ALTER TABLE markets ADD COLUMN IF NOT EXISTS price_structure TEXT NOT NULL DEFAULT 'linear_cent'`);
+    await client.query(`ALTER TABLE markets ADD COLUMN IF NOT EXISTS fractional BOOLEAN NOT NULL DEFAULT TRUE`);
+    await client.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS rounding_acc INT NOT NULL DEFAULT 0`);
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally { client.release(); }
+}
+
 async function createEvent(e) {
   const ev = await pool.query(
     'INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
@@ -447,6 +515,7 @@ async function init() {
   await pool.query(SCHEMA_V10);
   await pool.query(SCHEMA_V11);
   await pool.query(SCHEMA_V12);
+  await migrateV13(current);
   if (current >= 2 && current < 3) {
     console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
     await createEvent(SCALAR_EXAMPLE);

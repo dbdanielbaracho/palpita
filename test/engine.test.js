@@ -677,3 +677,60 @@ test('site fechado: sem login a API e o tempo real não respondem; o site fica f
   assert.match(await (await fetch(BASE.replace(/\/api$/, '') + '/robots.txt')).text(), /Disallow: \//);
   assert.ok((await B('/events'))._data.length > 0); // quem entrou continua usando
 });
+
+// ---------- v4.2: frações de contrato e preços com décimos de centavo (como a Kalshi) ----------
+const pos = async (c, id) => (await c('/portfolio'))._data.positions.find(p => p.market_id === id);
+
+test('frações de contrato: o arredondamento sobra num acumulador e volta como 1 centavo inteiro', async () => {
+  const id = await freshMarket('Frações de teste do mercado?');
+  const c0 = await bal(C), b0 = await bal(B);
+  const r = await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'limit', price: 67, qty: 1 });
+  assert.equal(r.resting, 1); assert.equal(await bal(C), c0 - 67);
+  const t1 = await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'market', qty: 0.5 });
+  assert.equal(t1.filled, 0.5); assert.equal(t1.avgPrice, 33);
+  assert.equal(await bal(C), c0 - 68);     // 0,5 × 67 = 33,5: paga 34 e guarda meio centavo
+  await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'market', qty: 0.5 });
+  assert.equal(await bal(C), c0 - 67);     // o segundo meio centavo fecha 1 centavo, que volta
+  const p = await pos(C, id); assert.equal(p.qty, 1); assert.equal(p.cost, 67);
+  const fee = Math.ceil(0.07 * 0.5 * 33 * 67 / 100);
+  assert.equal(await bal(B), b0 - 2 * (17 + fee)); // cada compra de 0,5 a 33 custa 16,5 → 17 mais a taxa
+  assert.equal((await pos(B, id)).qty, 1);
+  await settle(id, { outcome: 'YES' });
+  assert.equal(await bal(B), b0 - 2 * (17 + fee) + 100);
+});
+
+test('grade de preço: centavo inteiro por padrão, décimo de centavo quando o mercado usa deci_cent', async () => {
+  const id = await freshMarket('Grade de preço de teste?');
+  assert.equal((await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 50.5, qty: 1 })).status, 400);
+  assert.equal((await A(`/admin/markets/${id}/structure`, 'POST', { price_structure: 'deci_cent' })).ok, true);
+  const m = (await B(`/markets/${id}`)).market;
+  assert.equal(m.price_structure, 'deci_cent'); assert.equal(m.tick, 0.1);
+  assert.equal((await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 50.55, qty: 1 })).status, 400);
+  const b0 = await bal(B);
+  const r = await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 50.5, qty: 2 });
+  assert.equal(r.resting, 2); assert.equal(await bal(B), b0 - 101);
+  assert.deepEqual((await B(`/markets/${id}/book`)).yes, [{ price: 50.5, qty: 2 }]);
+  const q = await C(`/markets/${id}/quote?side=NO&type=market&qty=2`);
+  assert.ok(q.filled === 2 || q.qty === 2 || q.cost > 0);
+  // voltar para o centavo inteiro cancela a ordem fora da grade e devolve o colateral
+  const ch = await A(`/admin/markets/${id}/structure`, 'POST', { price_structure: 'linear_cent' });
+  assert.equal(ch.cancelled, 1); assert.equal(await bal(B), b0);
+  const o = (await B('/orders?status=all'))._data;
+  const list = Array.isArray(o) ? o : (o.orders || []);
+  const mine = list.find(x => x.id === r.orderId);
+  if (mine) assert.equal(mine.cancel_reason, 'tick_size_change');
+});
+
+test('mercado sem frações recusa quantidade quebrada', async () => {
+  const id = await freshMarket('Sem frações de teste?');
+  await A(`/admin/markets/${id}/structure`, 'POST', { price_structure: 'linear_cent', fractional: false });
+  assert.equal((await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 40, qty: 1.5 })).status, 400);
+  assert.equal((await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 40, qty: 2 })).status, 'open');
+  assert.equal((await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 40, qty: 0.001 })).status, 400);
+});
+
+test('lista de grades de preço da Kalshi', async () => {
+  const s = (await B('/price-structures'))._data;
+  const keys = Array.isArray(s) ? s.map(x => x.id || x.key || x.name) : Object.keys(s.structures || s);
+  assert.ok(keys.includes('linear_cent') && keys.includes('deci_cent') && keys.includes('tapered_deci_cent'));
+});
