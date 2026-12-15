@@ -1,276 +1,450 @@
-// Palpita — frontend (SPA simples com rotas por hash)
+// Palpita v2 — frontend (SPA com rotas por hash, livro de ofertas e tempo real)
 const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const app = $('#app');
-let me = null;
-let categories = [];
-let chart = null;
+let me = null, categories = [], chart = null, current = null; // current = { kind, id, refresh }
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const fmt = (n, d = 2) => Number(n).toLocaleString('pt-BR', { minimumFractionDigits: d, maximumFractionDigits: d });
+const nf = (n, d = 2) => Number(n).toLocaleString('pt-BR', { minimumFractionDigits: d, maximumFractionDigits: d });
+const F = cents => nf(cents / 100);                         // centavos -> "12,34"
+const SF = cents => (cents >= 0 ? '+' : '−') + F(Math.abs(cents));
 const fmtDate = d => new Date(d).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' });
-const fmtDateTime = d => new Date(d).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-const sideLabel = s => s === 'YES' ? 'Sim' : 'Não';
-const actionLabel = a => ({ BUY: 'Compra', SELL: 'Venda', PAYOUT: 'Pagamento' }[a] || a);
-const signed = n => (n >= 0 ? '+' : '') + fmt(n);
+const fmtDT = d => new Date(d).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+const sideLbl = s => s === 'YES' ? 'Sim' : 'Não';
+const cls = n => n >= 0 ? 'pos' : 'neg';
 
 async function api(path, opts = {}) {
   const res = await fetch('/api' + path, {
-    method: opts.method || 'GET',
+    method: opts.method || 'GET', credentials: 'same-origin',
     headers: opts.body ? { 'Content-Type': 'application/json' } : {},
     body: opts.body ? JSON.stringify(opts.body) : undefined,
-    credentials: 'same-origin',
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Algo deu errado.');
   return data;
 }
-
 function toast(msg) {
-  const t = $('#toast');
-  t.textContent = msg; t.classList.add('show');
-  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2800);
+  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 3200);
 }
 
 // ---------- tema ----------
 function applyTheme(t) { document.documentElement.dataset.theme = t; try { localStorage.setItem('theme', t); } catch {} }
-(function initTheme() {
-  let t = null; try { t = localStorage.getItem('theme'); } catch {}
-  applyTheme(t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
-})();
-$('#themeBtn').onclick = () => { applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); if (chart) route(); };
+(() => { let t = null; try { t = localStorage.getItem('theme'); } catch {} applyTheme(t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')); })();
+$('#themeBtn').onclick = () => { applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); current?.refresh?.(); };
 
 // ---------- sessão ----------
 async function refreshMe() {
   me = (await api('/me')).user;
   document.body.classList.toggle('logged', !!me);
   document.body.classList.toggle('admin', !!me?.is_admin);
-  $('#balance').textContent = me ? `${fmt(me.balance)} Fichas` : '';
+  $('#balance').textContent = me ? `${F(me.balance)} Fichas` : '';
+  const b = $('#bellCount'); if (b) { b.textContent = me?.unread || ''; b.hidden = !me?.unread; }
 }
 $('#logoutBtn').onclick = async () => { await api('/logout', { method: 'POST' }); await refreshMe(); location.hash = '#/'; };
 
+// ---------- tempo real ----------
+function connectStream() {
+  try {
+    const es = new EventSource('/api/stream');
+    let t;
+    es.onmessage = ev => {
+      const d = JSON.parse(ev.data);
+      if (!current) return;
+      const hit = (current.kind === 'market' && d.type === 'market' && d.id === current.id)
+        || (current.kind === 'event' && (d.type === 'market' || (d.type === 'comment' && d.event === current.id)))
+        || (current.kind === 'home') || d.type === 'events';
+      if (hit) { clearTimeout(t); t = setTimeout(() => { current?.refresh?.(); if (me) refreshMe(); }, 400); }
+    };
+  } catch {}
+}
+
 // ---------- componentes ----------
-function marketCard(m) {
-  const status = m.status === 'resolved'
-    ? `<span class="badge badge-${m.outcome === 'YES' ? 'yes' : 'no'}">Resolvido: ${sideLabel(m.outcome)}</span>`
-    : m.status === 'closed' ? '<span class="badge">Encerrado</span>' : `<span>Encerra ${fmtDate(m.close_at)}</span>`;
-  return `<a class="card mcard" href="#/m/${m.id}">
-    <div class="cat">${esc(m.category)}</div>
-    <div class="title">${esc(m.title)}</div>
-    <div class="prob"><span class="pct">${Math.round(m.yes)}%</span><div class="bar"><i style="width:${m.yes}%"></i></div></div>
-    <div class="btns"><div class="pill pill-yes">Sim ${fmt(m.yes, 0)}¢</div><div class="pill pill-no">Não ${fmt(100 - m.yes, 0)}¢</div></div>
-    <div class="meta"><span>Vol. ${fmt(m.volume, 0)} Fichas</span>${status}</div>
+function statusBadge(m) {
+  if (m.status === 'settled') return `<span class="badge badge-${m.outcome === 'YES' ? 'yes' : 'no'}">Resultado: ${sideLbl(m.outcome)}</span>`;
+  if (m.under_review) return '<span class="badge badge-warn">Resultado em revisão</span>';
+  if (m.status === 'closed') return '<span class="badge">Encerrado</span>';
+  if (m.paused) return '<span class="badge badge-warn">Pausado</span>';
+  return `<span>Encerra ${fmtDate(m.close_at)}</span>`;
+}
+const yesBtnPrice = m => m.ask ?? '—';
+const noBtnPrice = m => m.bid != null ? 100 - m.bid : '—';
+
+function eventCard(e) {
+  const single = e.markets.length === 1, m = e.markets[0];
+  const href = single ? `#/mercado/${m.id}` : `#/evento/${e.id}`;
+  const body = single ? `
+    <div class="prob"><span class="pct">${m.chance}%</span><div class="bar"><i style="width:${m.chance}%"></i></div></div>
+    <div class="btns"><span class="pill pill-yes">Sim ${yesBtnPrice(m)}¢</span><span class="pill pill-no">Não ${noBtnPrice(m)}¢</span></div>` : `
+    <div class="outcomes">${e.markets.slice(0, 3).map(o => `<div class="orow"><span class="oname">${esc(o.title)}</span>
+      <span class="ochance">${o.status === 'settled' ? (o.outcome === 'YES' ? '✔' : '—') : o.chance + '%'}</span></div>`).join('')}
+      ${e.markets.length > 3 ? `<div class="more">+${e.markets.length - 3} resultado(s)</div>` : ''}</div>`;
+  return `<a class="card mcard" href="${href}">
+    <div class="cat">${esc(e.category)}${e.markets.length > 1 ? ' · ' + e.markets.length + ' resultados' : ''}</div>
+    <div class="title">${esc(e.title)}</div>${body}
+    <div class="meta"><span>Vol. ${nf(e.volume, 0)} contratos</span>${single ? statusBadge(m) : (e.open ? `<span>Encerra ${fmtDate(e.close_at)}</span>` : '<span class="badge">Encerrado</span>')}</div>
   </a>`;
 }
 
-// ---------- páginas ----------
-async function pageHome(params) {
-  const cat = params.get('cat') || '';
-  const markets = await api('/markets');
-  const list = cat ? markets.filter(m => m.category === cat) : markets;
-  app.innerHTML = `
-    <h1>Preveja o futuro</h1>
-    <p class="sub">Compre "Sim" ou "Não" em eventos reais. O preço mostra a chance que o público dá para cada resultado.</p>
-    <div class="chips">
-      <a class="chip ${!cat ? 'active' : ''}" href="#/">Todos</a>
-      ${categories.map(c => `<a class="chip ${cat === c ? 'active' : ''}" href="#/?cat=${encodeURIComponent(c)}">${esc(c)}</a>`).join('')}
-    </div>
-    ${list.length ? `<div class="grid">${list.map(marketCard).join('')}</div>` : '<div class="empty">Nenhum mercado nesta categoria ainda.</div>'}`;
-}
-
-async function pageMarket(id) {
-  const data = await api('/markets/' + id);
-  const m = data.market;
-  const open = m.status === 'open';
-  let state = { tab: 'BUY', side: 'YES' };
-
-  app.innerHTML = `
-    <div class="market-layout">
-      <div>
-        <div class="card market-head">
-          <div class="cat badge">${esc(m.category)}</div>
-          <h1>${esc(m.title)}</h1>
-          <div class="bigprob"><b>${fmt(m.yes, 1)}%</b><span>de chance de "Sim"</span></div>
-          <div class="chart-box"><canvas id="chart"></canvas></div>
-          <div class="meta" style="margin-top:12px"><span>Volume: ${fmt(m.volume, 0)} Fichas</span>
-            <span>${m.status === 'resolved' ? 'Resolvido: ' + sideLabel(m.outcome) : (open ? 'Encerra ' : 'Encerrou ') + fmtDate(m.close_at)}</span></div>
-        </div>
-        ${m.description ? `<div class="card section"><h2>Sobre</h2><div class="rules">${esc(m.description)}</div></div>` : ''}
-        <div class="card section"><h2>Regras de resolução</h2><div class="rules">${esc(m.rules) || 'O administrador define o resultado após o encerramento.'}</div></div>
-        <div class="card section"><h2>Atividade recente</h2>
-          ${data.recent.length ? `<div class="table-wrap"><table><tbody>${data.recent.map(t => `
-            <tr><td>${esc(t.name)}</td><td>${actionLabel(t.action)} <b class="${t.side === 'YES' ? 'pos' : 'neg'}">${sideLabel(t.side)}</b></td>
-            <td class="num">${fmt(t.shares, 0)} contratos</td><td class="num">${fmt(t.amount)} F</td><td class="num" style="color:var(--muted)">${fmtDateTime(t.created_at)}</td></tr>`).join('')}
-          </tbody></table></div>` : '<div class="empty" style="padding:16px">Ninguém negociou ainda. Seja o primeiro!</div>'}
-        </div>
-      </div>
-      <aside class="card trade" id="trade"></aside>
-    </div>`;
-
-  drawChart(data.history);
-
-  const panel = $('#trade');
-  const owned = side => data.positions.find(p => p.side === side)?.shares || 0;
-
-  function renderPanel() {
-    if (!open) {
-      panel.innerHTML = `<h2>Negociação encerrada</h2><p class="sub">${m.status === 'resolved'
-        ? `Este mercado foi resolvido como <b>${sideLabel(m.outcome)}</b>. Contratos vencedores já foram pagos.`
-        : 'Aguardando o administrador definir o resultado.'}</p>${positionsHtml()}`;
-      return;
-    }
-    if (!me) {
-      panel.innerHTML = `<h2>Negociar</h2><p class="sub">Entre ou crie sua conta para ganhar 1.000 Fichas e começar a prever.</p>
-        <a class="btn btn-primary btn-block" href="#/entrar" style="display:block;text-align:center">Entrar ou cadastrar</a>`;
-      return;
-    }
-    const yes = m.yes, no = 100 - m.yes;
-    panel.innerHTML = `
-      <div class="tabs"><button data-tab="BUY" class="${state.tab === 'BUY' ? 'active' : ''}">Comprar</button>
-        <button data-tab="SELL" class="${state.tab === 'SELL' ? 'active' : ''}">Vender</button></div>
-      <div class="sides">
-        <button class="side yes ${state.side === 'YES' ? 'active' : ''}" data-side="YES">Sim ${fmt(yes, 1)}¢</button>
-        <button class="side no ${state.side === 'NO' ? 'active' : ''}" data-side="NO">Não ${fmt(no, 1)}¢</button>
-      </div>
-      <label for="shares">Quantidade de contratos${state.tab === 'SELL' ? ` (você tem ${fmt(owned(state.side), 2)})` : ''}</label>
-      <input id="shares" type="number" min="1" step="1" value="10" inputmode="numeric">
-      <div class="summary" id="summary"></div>
-      <button class="btn btn-block ${state.side === 'YES' ? 'btn-yes' : 'btn-no'}" id="doTrade">
-        ${state.tab === 'BUY' ? 'Comprar' : 'Vender'} ${sideLabel(state.side)}</button>
-      <div class="err" id="tradeErr"></div>
-      <div class="note">Cada contrato vencedor paga 1 Ficha (100¢).</div>
-      ${positionsHtml()}`;
-
-    panel.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { state.tab = b.dataset.tab; renderPanel(); });
-    panel.querySelectorAll('[data-side]').forEach(b => b.onclick = () => { state.side = b.dataset.side; renderPanel(); });
-    const input = $('#shares');
-    if (state.tab === 'SELL') input.value = Math.floor(owned(state.side)) || '';
-    let timer;
-    input.oninput = () => { clearTimeout(timer); timer = setTimeout(updateQuote, 200); };
-    $('#doTrade').onclick = doTrade;
-    updateQuote();
-  }
-
-  function positionsHtml() {
-    if (!data.positions.length) return '';
-    return `<div class="section"><h2>Sua posição</h2>${data.positions.map(p => `
-      <div class="summary"><div><span>${sideLabel(p.side)}</span><b>${fmt(p.shares, 2)} contratos</b></div>
-      <div><span>Custo</span><b>${fmt(p.cost_basis)} F</b></div></div>`).join('')}</div>`;
-  }
-
-  async function updateQuote() {
-    const shares = Number($('#shares')?.value) || 0;
-    const box = $('#summary');
-    if (!box) return;
-    if (shares <= 0) { box.innerHTML = ''; return; }
-    const q = await api(`/markets/${id}/quote?side=${state.side}&action=${state.tab}&shares=${shares}`);
-    box.innerHTML = state.tab === 'BUY'
-      ? `<div><span>Preço médio</span><b>${fmt(q.avgPrice * 100, 1)}¢</b></div>
-         <div><span>Custo total</span><b>${fmt(q.amount)} Fichas</b></div>
-         <div><span>Ganho se acertar</span><b class="pos">${fmt(shares)} Fichas (${signed(shares - q.amount)})</b></div>`
-      : `<div><span>Preço médio</span><b>${fmt(q.avgPrice * 100, 1)}¢</b></div>
-         <div><span>Você recebe</span><b class="pos">${fmt(q.amount)} Fichas</b></div>`;
-  }
-
-  async function doTrade() {
-    const shares = Number($('#shares').value);
-    const btn = $('#doTrade'); btn.disabled = true; $('#tradeErr').textContent = '';
-    try {
-      const r = await api(`/markets/${id}/trade`, { method: 'POST', body: { side: state.side, action: state.tab, shares } });
-      toast(`${state.tab === 'BUY' ? 'Compra' : 'Venda'} feita! ${fmt(r.amount)} Fichas.`);
-      await refreshMe();
-      pageMarket(id);
-    } catch (e) { $('#tradeErr').textContent = e.message; btn.disabled = false; }
-  }
-
-  renderPanel();
-}
-
-function drawChart(history) {
-  if (!window.Chart) { setTimeout(() => drawChart(history), 150); return; }
-  const ctx = $('#chart'); if (!ctx) return;
+function drawChart(history, canvas) {
+  if (!window.Chart) { setTimeout(() => drawChart(history, canvas), 150); return; }
+  if (!canvas || !canvas.isConnected) return;
   const dark = document.documentElement.dataset.theme === 'dark';
-  const color = dark ? '#34d399' : '#059669';
-  const grid = dark ? 'rgba(148,163,184,.12)' : 'rgba(15,23,42,.06)';
-  const muted = dark ? '#94a3b8' : '#64748b';
-  const pts = history.length === 1 ? [history[0], { t: new Date().toISOString(), p: history[0].p }] : history;
+  const color = dark ? '#34d399' : '#059669', grid = dark ? 'rgba(148,163,184,.12)' : 'rgba(15,23,42,.06)', muted = dark ? '#94a3b8' : '#64748b';
+  const pts = history.length === 1 ? [history[0], { t: new Date().toISOString(), p: history[0].p }] : history.concat([{ t: new Date().toISOString(), p: history.at(-1).p }]);
   if (chart) chart.destroy();
-  chart = new Chart(ctx, {
+  chart = new Chart(canvas, {
     type: 'line',
-    data: { labels: pts.map(h => fmtDateTime(h.t)), datasets: [{ data: pts.map(h => h.p), borderColor: color, borderWidth: 2.5,
-      backgroundColor: color + '1a', fill: true, pointRadius: 0, tension: .25, stepped: false }] },
+    data: { labels: pts.map(h => fmtDT(h.t)), datasets: [{ data: pts.map(h => h.p), borderColor: color, borderWidth: 2.5,
+      backgroundColor: color + '1a', fill: true, pointRadius: 0, stepped: 'before' }] },
     options: { maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false },
-      plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => ` Sim: ${fmt(c.parsed.y, 1)}%` } } },
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => ` Sim: ${c.parsed.y}%` } } },
       scales: { y: { min: 0, max: 100, ticks: { callback: v => v + '%', color: muted }, grid: { color: grid } },
         x: { ticks: { maxTicksLimit: 5, color: muted }, grid: { display: false } } } },
   });
 }
 
+function commentsHtml(eventId, comments) {
+  return `<div class="card section"><h2>Comentários</h2>
+    ${me ? `<form class="cform" id="cform"><input id="cbody" maxlength="1000" placeholder="O que você acha?"><button class="btn btn-primary">Enviar</button></form>` : '<p class="sub"><a href="#/entrar" class="link">Entre</a> para comentar.</p>'}
+    <div id="clist">${comments.length ? comments.map(c => `<div class="comment"><b>${esc(c.name)}</b> <span class="muted">${fmtDT(c.created_at)}</span><div>${esc(c.body)}</div></div>`).join('') : '<div class="muted" style="padding:8px 0">Nenhum comentário ainda.</div>'}</div>
+  </div>`;
+}
+function bindComments(eventId, after) {
+  const f = $('#cform'); if (!f) return;
+  f.onsubmit = async e => {
+    e.preventDefault();
+    try { await api(`/events/${eventId}/comments`, { method: 'POST', body: { body: $('#cbody').value } }); $('#cbody').value = ''; after(); }
+    catch (err) { toast(err.message); }
+  };
+}
+
+// ---------- páginas ----------
+async function pageHome(params) {
+  const cat = params.get('cat') || '';
+  const render = async () => {
+    const events = await api('/events');
+    const list = cat ? events.filter(e => e.category === cat) : events;
+    app.innerHTML = `
+      <h1>Preveja o futuro</h1>
+      <p class="sub">Negocie "Sim" ou "Não" sobre eventos reais com outras pessoas. O preço mostra a chance que o mercado dá para cada resultado. <a href="#/como-funciona" class="link">Como funciona</a></p>
+      <div class="chips"><a class="chip ${!cat ? 'active' : ''}" href="#/">Todos</a>
+        ${categories.map(c => `<a class="chip ${cat === c ? 'active' : ''}" href="#/?cat=${encodeURIComponent(c)}">${esc(c)}</a>`).join('')}</div>
+      ${list.length ? `<div class="grid">${list.map(eventCard).join('')}</div>` : '<div class="empty">Nenhum mercado nesta categoria ainda.</div>'}`;
+  };
+  current = { kind: 'home', refresh: render };
+  await render();
+}
+
+async function pageEvent(id) {
+  const render = async () => {
+    const d = await api('/events/' + id);
+    if (d.markets.length === 1) { location.replace('#/mercado/' + d.markets[0].id); return; }
+    app.innerHTML = `
+      <div class="card section"><div class="badge">${esc(d.event.category)}</div>
+        <h1>${esc(d.event.title)}</h1>
+        ${d.event.description ? `<p class="sub">${esc(d.event.description)}</p>` : ''}
+        ${d.event.mutually_exclusive ? '<p class="muted small">Só um resultado pode ser SIM. Quando ele for confirmado, os demais são liquidados como NÃO.</p>' : ''}
+        <div class="table-wrap"><table class="otable"><thead><tr><th>Resultado</th><th class="num">Chance</th><th></th></tr></thead><tbody>
+        ${d.markets.map(m => `<tr><td><a href="#/mercado/${m.id}" class="oname">${esc(m.title)}</a><div class="small muted">Vol. ${nf(m.volume, 0)} · ${statusBadge(m)}</div></td>
+          <td class="num"><b class="big">${m.chance}%</b></td>
+          <td class="num nowrap">${m.status === 'open' && !m.paused ? `<a class="pill pill-yes" href="#/mercado/${m.id}?lado=YES">Sim ${yesBtnPrice(m)}¢</a>
+            <a class="pill pill-no" href="#/mercado/${m.id}?lado=NO">Não ${noBtnPrice(m)}¢</a>` : ''}</td></tr>`).join('')}
+        </tbody></table></div>
+      </div>
+      ${commentsHtml(id, d.comments)}`;
+    bindComments(id, render);
+  };
+  current = { kind: 'event', id, refresh: render };
+  await render();
+}
+
+async function pageMarket(id, params) {
+  const state = { tab: 'BUY', side: params.get('lado') === 'NO' ? 'NO' : 'YES', type: 'limit', price: null, qty: 10 };
+  let d = await api('/markets/' + id);
+  if (state.price == null) state.price = state.side === 'YES' ? (d.market.ask ?? d.market.chance) : (d.market.bid != null ? 100 - d.market.bid : 100 - d.market.chance);
+  const multi = d.siblings.length > 1;
+
+  app.innerHTML = `
+    <div class="crumbs"><a href="#/">Mercados</a> ›
+      ${multi ? `<a href="#/evento/${d.event.id}">${esc(d.event.title)}</a> › <span>${esc(d.market.title)}</span>` : `<span>${esc(d.event.category)}</span>`}</div>
+    <div class="market-layout">
+      <div>
+        <div class="card" id="head"></div>
+        <div class="card section"><h2>Livro de ofertas</h2><div id="book"></div></div>
+        <div class="card section" id="myOrdersBox" hidden><h2>Suas ordens abertas</h2><div id="myOrders"></div></div>
+        <div class="card section"><h2>Regras de resolução</h2><div id="rules"></div></div>
+        <div class="card section"><h2>Negócios recentes</h2><div id="trades"></div></div>
+        <div id="comments"></div>
+      </div>
+      <aside class="card trade" id="trade"></aside>
+    </div>`;
+
+  function renderHead() {
+    const m = d.market;
+    $('#head').innerHTML = `
+      ${multi ? `<div class="sibs">${d.siblings.map(s => `<a href="#/mercado/${s.id}" class="chip ${s.id === m.id ? 'active' : ''}">${esc(s.title)}</a>`).join('')}</div>` : ''}
+      <div class="badge">${esc(d.event.category)}</div>
+      <h1>${multi ? `${esc(d.event.title)} <span class="muted">— ${esc(m.title)}</span>` : esc(m.title)}</h1>
+      <div class="bigprob"><b>${m.chance}%</b><span>de chance de "Sim"</span>
+        ${m.bid != null || m.ask != null ? `<span class="spread">Compra ${m.bid ?? '—'}¢ · Venda ${m.ask ?? '—'}¢</span>` : ''}</div>
+      <div class="chart-box"><canvas id="chart"></canvas></div>
+      <div class="meta" style="margin-top:12px"><span>Volume: ${nf(m.volume, 0)} contratos</span>${statusBadge(m)}</div>`;
+    drawChart(d.history, $('#chart'));
+  }
+
+  function renderBook() {
+    const asks = d.book.no.map(r => ({ price: 100 - r.price, qty: r.qty })).sort((a, b) => b.price - a.price); // vendas de SIM
+    const bids = d.book.yes;                                                                                    // compras de SIM
+    const max = Math.max(1, ...asks.map(r => r.qty), ...bids.map(r => r.qty));
+    const row = (r, kind) => `<div class="brow ${kind}" data-price="${r.price}" data-kind="${kind}"><i style="width:${r.qty / max * 100}%"></i>
+      <span class="bp">${r.price}¢</span><span class="bq">${nf(r.qty, 0)}</span><span class="bt">${F(r.qty * r.price)}</span></div>`;
+    $('#book').innerHTML = !asks.length && !bids.length ? '<div class="muted">Nenhuma oferta no momento. Coloque uma ordem limitada para abrir o livro.</div>' : `
+      <div class="bhead"><span>Preço do Sim</span><span>Contratos</span><span>Total (Fichas)</span></div>
+      <div class="blabel neg">Vendas de Sim (= compras de Não)</div>
+      ${asks.slice(-8).map(r => row(r, 'ask')).join('') || '<div class="muted small">—</div>'}
+      <div class="bmid">${d.market.bid != null && d.market.ask != null ? `Diferença: ${d.market.ask - d.market.bid}¢` : ''}</div>
+      ${bids.slice(0, 8).map(r => row(r, 'bid')).join('') || '<div class="muted small">—</div>'}
+      <div class="blabel pos">Compras de Sim</div>
+      <p class="small muted">Clique em um preço para usá-lo na sua ordem.</p>`;
+    $$('#book .brow').forEach(el => el.onclick = () => {
+      const p = +el.dataset.price;
+      // Clicar numa venda de Sim = comprar Sim nesse preço; clicar numa compra de Sim = vender Sim nesse preço
+      if (el.dataset.kind === 'ask') Object.assign(state, { tab: 'BUY', side: 'YES', type: 'limit', price: p });
+      else Object.assign(state, { tab: 'SELL', side: 'YES', type: 'limit', price: p });
+      renderPanel();
+    });
+  }
+
+  function renderRules() {
+    const m = d.market;
+    $('#rules').innerHTML = `<div class="rules">${esc(m.rules)}</div>
+      <div class="kv"><span>Fonte oficial</span><b>${esc(m.source) || '—'}</b></div>
+      <div class="kv"><span>Encerramento</span><b>${new Date(m.close_at).toLocaleString('pt-BR')}</b></div>
+      <div class="kv"><span>Pagamento</span><b>100¢ (1 Ficha) por contrato vencedor</b></div>
+      <div class="kv"><span>Taxa taker / maker</span><b>${nf(m.taker_fee_rate * 100, 2)}% / ${nf(m.maker_fee_rate * 100, 2)}% × C × P × (1−P)</b></div>
+      <div class="kv"><span>Limite de posição</span><b>${nf(m.position_limit, 0)} contratos</b></div>
+      ${m.recurrence !== 'none' ? `<div class="kv"><span>Recorrência</span><b>${m.recurrence === 'daily' ? 'Diária' : 'Semanal'}</b></div>` : ''}`;
+  }
+
+  function renderTrades() {
+    $('#trades').innerHTML = d.trades.length ? `<div class="table-wrap"><table><thead><tr><th>Quando</th><th>Lado do agressor</th><th class="num">Preço do Sim</th><th class="num">Contratos</th></tr></thead><tbody>
+      ${d.trades.map(t => `<tr><td>${fmtDT(t.created_at)}</td><td><b class="${t.taker_side === 'YES' ? 'pos' : 'neg'}">${sideLbl(t.taker_side)}</b></td>
+        <td class="num">${t.yes_price}¢</td><td class="num">${nf(t.qty, 0)}</td></tr>`).join('')}</tbody></table></div>`
+      : '<div class="muted">Nenhum negócio ainda.</div>';
+  }
+
+  function renderMyOrders() {
+    $('#myOrdersBox').hidden = !d.orders.length;
+    $('#myOrders').innerHTML = `<div class="table-wrap"><table><thead><tr><th>Ordem</th><th class="num">Preço</th><th class="num">Restante</th><th></th></tr></thead><tbody>
+      ${d.orders.map(o => `<tr><td>Comprar <b class="${o.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(o.side)}</b></td><td class="num">${o.price}¢</td>
+        <td class="num">${nf(o.remaining, 0)} / ${nf(o.qty, 0)}</td><td class="num"><button class="btn btn-ghost btn-sm" data-cancel="${o.id}">Cancelar</button></td></tr>`).join('')}
+      </tbody></table></div><p class="small muted">"Vender Sim" aparece aqui como "Comprar Não" pelo preço complementar (100¢ − preço), como na Kalshi.</p>`;
+    $$('[data-cancel]').forEach(b => b.onclick = async () => {
+      try { await api('/orders/' + b.dataset.cancel, { method: 'DELETE' }); toast('Ordem cancelada. Garantia devolvida.'); await reload(); } catch (e) { toast(e.message); }
+    });
+  }
+
+  function held(side) { const p = d.position; return p ? (side === 'YES' ? p.yes_qty : p.no_qty) : 0; }
+
+  function renderPanel() {
+    const m = d.market, panel = $('#trade');
+    const pos = d.position && (d.position.yes_qty || d.position.no_qty) ? d.position : null;
+    const posHtml = pos ? `<div class="section"><h2>Sua posição</h2>
+      ${pos.yes_qty ? `<div class="kv"><span>Sim</span><b>${nf(pos.yes_qty, 0)} contratos · custo médio ${nf(pos.yes_cost / pos.yes_qty, 1)}¢</b></div>` : ''}
+      ${pos.no_qty ? `<div class="kv"><span>Não</span><b>${nf(pos.no_qty, 0)} contratos · custo médio ${nf(pos.no_cost / pos.no_qty, 1)}¢</b></div>` : ''}
+      <div class="kv"><span>Lucro realizado</span><b class="${cls(pos.realized)}">${SF(pos.realized)}</b></div></div>` : '';
+    if (m.status !== 'open' || m.paused) {
+      panel.innerHTML = `<h2>${m.paused ? 'Negociação pausada' : 'Negociação encerrada'}</h2><p class="sub">${m.status === 'settled'
+        ? `Resultado: <b>${sideLbl(m.outcome)}</b>. Os contratos vencedores já foram pagos.`
+        : m.under_review ? 'O resultado está em revisão pela administração.' : m.paused ? 'A administração pausou temporariamente este mercado.' : 'Aguardando a definição do resultado.'}</p>${posHtml}`;
+      return;
+    }
+    if (!me) {
+      panel.innerHTML = `<h2>Negociar</h2><p class="sub">Crie sua conta e ganhe 1.000 Fichas para começar.</p>
+        <a class="btn btn-primary btn-block" href="#/entrar">Entrar ou cadastrar</a>`;
+      return;
+    }
+    const sell = state.tab === 'SELL';
+    if (sell && !held('YES') && !held('NO')) state.tab = 'BUY';
+    if (state.tab === 'SELL' && !held(state.side)) state.side = held('YES') ? 'YES' : 'NO';
+    const yesP = sell ? (m.bid ?? '—') : (m.ask ?? '—');
+    const noP = sell ? (m.ask != null ? 100 - m.ask : '—') : (m.bid != null ? 100 - m.bid : '—');
+    panel.innerHTML = `
+      <div class="tabs"><button data-tab="BUY" class="${state.tab === 'BUY' ? 'active' : ''}">Comprar</button>
+        <button data-tab="SELL" class="${state.tab === 'SELL' ? 'active' : ''}" ${!held('YES') && !held('NO') ? 'disabled title="Você não tem contratos para vender"' : ''}>Vender</button></div>
+      <div class="sides">
+        <button class="side yes ${state.side === 'YES' ? 'active' : ''}" data-side="YES" ${state.tab === 'SELL' && !held('YES') ? 'disabled' : ''}>Sim ${yesP}${yesP === '—' ? '' : '¢'}</button>
+        <button class="side no ${state.side === 'NO' ? 'active' : ''}" data-side="NO" ${state.tab === 'SELL' && !held('NO') ? 'disabled' : ''}>Não ${noP}${noP === '—' ? '' : '¢'}</button>
+      </div>
+      <div class="seg"><button data-type="limit" class="${state.type === 'limit' ? 'active' : ''}">Ordem limitada</button>
+        <button data-type="market" class="${state.type === 'market' ? 'active' : ''}">A mercado</button></div>
+      ${state.type === 'limit' ? `<label for="price">Preço limite (¢) — ${sell ? 'mínimo que aceita receber' : 'máximo que aceita pagar'}</label>
+        <input id="price" type="number" min="1" max="99" step="1" value="${state.price}" inputmode="numeric">` : ''}
+      <label for="qty">Contratos${sell ? ` (você tem ${nf(held(state.side), 0)})` : ''}</label>
+      <input id="qty" type="number" min="1" step="1" value="${sell ? Math.min(state.qty, held(state.side)) || held(state.side) : state.qty}" inputmode="numeric">
+      <div class="summary" id="summary"></div>
+      <button class="btn btn-block ${state.side === 'YES' ? 'btn-yes' : 'btn-no'}" id="go">${sell ? 'Vender' : 'Comprar'} ${sideLbl(state.side)}</button>
+      <div class="err" id="err"></div>
+      <div class="note">Contrato vencedor paga 100¢. Disponível: ${F(me.balance)} Fichas.</div>
+      ${posHtml}`;
+    $$('[data-tab]', panel).forEach(b => b.onclick = () => { state.tab = b.dataset.tab; state.price = suggested(); renderPanel(); });
+    $$('[data-side]', panel).forEach(b => b.onclick = () => { state.side = b.dataset.side; state.price = suggested(); renderPanel(); });
+    $$('[data-type]', panel).forEach(b => b.onclick = () => { state.type = b.dataset.type; renderPanel(); });
+    let t; const upd = () => { clearTimeout(t); t = setTimeout(updateQuote, 200); };
+    if ($('#price')) $('#price').oninput = () => { state.price = +$('#price').value; upd(); };
+    $('#qty').oninput = () => { state.qty = +$('#qty').value; upd(); };
+    $('#go').onclick = submit;
+    updateQuote();
+  }
+
+  function suggested() {
+    const m = d.market;
+    if (state.tab === 'BUY') return state.side === 'YES' ? (m.ask ?? m.chance) : (m.bid != null ? 100 - m.bid : 100 - m.chance);
+    return state.side === 'YES' ? (m.bid ?? m.chance) : (m.ask != null ? 100 - m.ask : 100 - m.chance);
+  }
+
+  async function updateQuote() {
+    const box = $('#summary'); if (!box) return;
+    const qty = +$('#qty').value || 0, price = state.type === 'limit' ? (+$('#price')?.value || 0) : null;
+    if (qty <= 0 || (state.type === 'limit' && (price < 1 || price > 99))) { box.innerHTML = ''; return; }
+    try {
+      const q = await api(`/markets/${id}/quote?side=${state.side}&action=${state.tab}&type=${state.type}&qty=${qty}${price ? '&price=' + price : ''}`);
+      const sell = state.tab === 'SELL';
+      // Na venda, o motor compra o lado oposto: o preço recebido = 100 − preço pago
+      const avg = q.filled ? (sell ? 100 - q.avgPrice : q.avgPrice) : 0;
+      box.innerHTML = `
+        ${q.filled ? `<div><span>Executa agora</span><b>${nf(q.filled, 0)} a ${nf(avg, 1)}¢ (média)</b></div>` : ''}
+        ${q.filled ? `<div><span>${sell ? 'Você recebe' : 'Custo'}</span><b>${F(sell ? q.filled * 100 - q.cost : q.cost)} Fichas</b></div>
+          <div><span>Taxa (taker)</span><b>${F(q.fees)} Fichas</b></div>` : ''}
+        ${q.resting ? `<div><span>Fica no livro</span><b>${nf(q.resting, 0)} a ${price}¢</b></div>` : ''}
+        ${!sell && q.resting ? `<div><span>Garantia travada</span><b>${F(q.restingCollateral)} Fichas</b></div>` : ''}
+        ${!q.filled && !q.resting ? '<div class="muted">Sem ofertas para executar a mercado agora.</div>' : ''}
+        ${!sell ? `<div><span>Recebe se acertar</span><b class="pos">${F(q.payoutIfWin)} Fichas</b></div>` : ''}`;
+    } catch (e) { box.innerHTML = `<div class="neg">${esc(e.message)}</div>`; }
+  }
+
+  async function submit() {
+    const btn = $('#go'); btn.disabled = true; $('#err').textContent = '';
+    const body = { marketId: id, side: state.side, action: state.tab, type: state.type, qty: +$('#qty').value };
+    if (state.type === 'limit') body.price = +$('#price').value;
+    try {
+      const r = await api('/orders', { method: 'POST', body });
+      const msg = r.filled ? `Executado: ${nf(r.filled, 0)} contrato(s).` : '';
+      toast(`${msg}${r.resting ? ` ${nf(r.resting, 0)} no livro aguardando.` : ''}`.trim() || 'Ordem enviada.');
+      await refreshMe(); await reload();
+    } catch (e) { $('#err').textContent = e.message; btn.disabled = false; }
+  }
+
+  async function loadComments() {
+    const ev = await api('/events/' + d.event.id);
+    if (!$('#comments')) return;
+    $('#comments').innerHTML = commentsHtml(d.event.id, ev.comments);
+    bindComments(d.event.id, loadComments);
+  }
+
+  async function reload(silent) {
+    d = await api('/markets/' + id);
+    if (!$('#head')) return;
+    renderHead(); renderBook(); renderTrades(); renderMyOrders(); renderRules();
+    if (!silent) renderPanel(); else updateQuote();
+  }
+  current = { kind: 'market', id, refresh: () => reload(true) };
+  renderHead(); renderBook(); renderTrades(); renderMyOrders(); renderRules(); renderPanel();
+  await loadComments();
+}
+
 async function pagePortfolio() {
   if (!me) { location.hash = '#/entrar'; return; }
-  const d = await api('/portfolio');
-  app.innerHTML = `
-    <h1>Carteira</h1><p class="sub">Suas Fichas, posições e histórico.</p>
-    <div class="stats">
-      <div class="card stat"><div class="lbl">Saldo disponível</div><div class="val">${fmt(d.balance)}</div></div>
-      <div class="card stat"><div class="lbl">Em posições</div><div class="val">${fmt(d.invested)}</div></div>
-      <div class="card stat"><div class="lbl">Patrimônio total</div><div class="val">${fmt(d.total)}</div></div>
-      <div class="card stat"><div class="lbl">Lucro / prejuízo</div><div class="val ${d.pnl >= 0 ? 'pos' : 'neg'}">${signed(d.pnl)}</div></div>
-    </div>
-    <div class="card"><h2>Posições</h2>
-      ${d.positions.length ? `<div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Lado</th><th class="num">Contratos</th>
-        <th class="num">Preço atual</th><th class="num">Custo</th><th class="num">Valor</th><th class="num">L/P</th></tr></thead><tbody>
-        ${d.positions.map(p => `<tr><td><a href="#/m/${p.market_id}">${esc(p.title)}</a></td>
-          <td><b class="${p.side === 'YES' ? 'pos' : 'neg'}">${sideLabel(p.side)}</b></td><td class="num">${fmt(p.shares)}</td>
-          <td class="num">${fmt(p.price, 1)}¢</td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.value)}</td>
-          <td class="num ${p.pnl >= 0 ? 'pos' : 'neg'}">${signed(p.pnl)}</td></tr>`).join('')}
-      </tbody></table></div>` : '<div class="empty">Você ainda não tem posições. <a href="#/" style="color:var(--accent)">Veja os mercados</a>.</div>'}
-    </div>
-    <div class="card section"><h2>Histórico</h2>
-      ${d.history.length ? `<div class="table-wrap"><table><thead><tr><th>Data</th><th>Mercado</th><th>Operação</th><th class="num">Contratos</th><th class="num">Fichas</th></tr></thead><tbody>
-        ${d.history.map(t => `<tr><td>${fmtDateTime(t.created_at)}</td><td><a href="#/m/${t.market_id}">${esc(t.title)}</a></td>
-          <td>${actionLabel(t.action)} ${sideLabel(t.side)}</td><td class="num">${fmt(t.shares)}</td>
-          <td class="num ${t.action === 'BUY' ? 'neg' : 'pos'}">${t.action === 'BUY' ? '-' : '+'}${fmt(t.amount)}</td></tr>`).join('')}
-      </tbody></table></div>` : '<div class="empty">Nenhuma operação ainda.</div>'}
-    </div>`;
+  const render = async () => {
+    const [p, orders, keys] = await Promise.all([api('/portfolio'), api('/orders?status=open'), api('/keys')]);
+    app.innerHTML = `
+      <h1>Carteira</h1><p class="sub">Suas Fichas, posições, ordens e histórico.</p>
+      <div class="stats">
+        <div class="card stat"><div class="lbl">Disponível</div><div class="val">${F(p.balance)}</div></div>
+        <div class="card stat"><div class="lbl">Garantia em ordens</div><div class="val">${F(p.reserved)}</div></div>
+        <div class="card stat"><div class="lbl">Valor das posições</div><div class="val">${F(p.invested)}</div></div>
+        <div class="card stat"><div class="lbl">Patrimônio total</div><div class="val">${F(p.total)}</div></div>
+        <div class="card stat"><div class="lbl">Lucro / prejuízo</div><div class="val ${cls(p.pnl)}">${SF(p.pnl)}</div></div>
+        <div class="card stat"><div class="lbl">Taxas pagas</div><div class="val">${F(p.fees)}</div></div>
+      </div>
+      <div class="card"><h2>Posições</h2>${p.positions.length ? `<div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Lado</th><th class="num">Contratos</th>
+        <th class="num">Custo médio</th><th class="num">Preço atual</th><th class="num">Valor</th><th class="num">L/P</th><th class="num">Se acertar</th></tr></thead><tbody>
+        ${p.positions.map(x => `<tr><td><a href="#/mercado/${x.market_id}" class="link">${esc(x.event_title)}${x.title !== x.event_title ? ' — ' + esc(x.title) : ''}</a></td>
+          <td><b class="${x.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(x.side)}</b></td><td class="num">${nf(x.qty, 0)}</td><td class="num">${nf(x.avg, 1)}¢</td>
+          <td class="num">${x.price}¢</td><td class="num">${F(x.value)}</td><td class="num ${cls(x.pnl)}">${SF(x.pnl)}</td><td class="num">${F(x.payout)}</td></tr>`).join('')}
+        </tbody></table></div>` : '<div class="empty">Nenhuma posição aberta. <a href="#/" class="link">Veja os mercados</a>.</div>'}</div>
+      <div class="card section"><h2>Ordens abertas</h2>${orders.length ? `<div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Ordem</th><th class="num">Preço</th><th class="num">Restante</th><th></th></tr></thead><tbody>
+        ${orders.map(o => `<tr><td><a href="#/mercado/${o.market_id}" class="link">${esc(o.event_title)}${o.title !== o.event_title ? ' — ' + esc(o.title) : ''}</a></td>
+          <td>Comprar <b class="${o.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(o.side)}</b></td><td class="num">${o.price}¢</td><td class="num">${nf(o.remaining, 0)}/${nf(o.qty, 0)}</td>
+          <td class="num"><button class="btn btn-ghost btn-sm" data-cancel="${o.id}">Cancelar</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="muted">Nenhuma ordem aberta.</div>'}</div>
+      <div class="card section"><h2>Negócios</h2>${p.trades.length ? `<div class="table-wrap"><table><thead><tr><th>Quando</th><th>Mercado</th><th>Comprou</th><th class="num">Preço</th><th class="num">Contratos</th><th class="num">Taxa</th><th>Tipo</th></tr></thead><tbody>
+        ${p.trades.map(t => `<tr><td>${fmtDT(t.created_at)}</td><td><a href="#/mercado/${t.market_id}" class="link">${esc(t.event_title)}${t.title !== t.event_title ? ' — ' + esc(t.title) : ''}</a></td>
+          <td><b class="${t.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(t.side)}</b></td><td class="num">${t.side === 'YES' ? t.yes_price : 100 - t.yes_price}¢</td>
+          <td class="num">${nf(t.qty, 0)}</td><td class="num">${F(t.fee)}</td><td>${t.role === 'taker' ? 'Taker' : 'Maker'}</td></tr>`).join('')}</tbody></table></div>` : '<div class="muted">Nenhum negócio ainda.</div>'}</div>
+      <div class="card section"><h2>Liquidações</h2>${p.settlements.length ? `<div class="table-wrap"><table><thead><tr><th>Quando</th><th>Mercado</th><th>Resultado</th><th class="num">Recebido</th></tr></thead><tbody>
+        ${p.settlements.map(s => `<tr><td>${fmtDT(s.created_at)}</td><td>${esc(s.event_title)}${s.title !== s.event_title ? ' — ' + esc(s.title) : ''}</td>
+          <td>${sideLbl(s.outcome)}</td><td class="num pos">${F(s.payout)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="muted">Nenhuma liquidação ainda.</div>'}</div>
+      <div class="card section"><h2>Chaves de API</h2>
+        <p class="sub small">Use para negociar por programa: envie o cabeçalho <code>Authorization: Bearer SUA_CHAVE</code>. Veja os endpoints em <a href="#/como-funciona" class="link">Como funciona</a>.</p>
+        <div id="newKey"></div>
+        ${keys.length ? `<table><tbody>${keys.map(k => `<tr><td><code>${esc(k.prefix)}…</code></td><td class="muted">Criada ${fmtDT(k.created_at)}${k.last_used_at ? ' · usada ' + fmtDT(k.last_used_at) : ''}</td>
+          <td class="num"><button class="btn btn-ghost btn-sm" data-delkey="${k.id}">Apagar</button></td></tr>`).join('')}</tbody></table>` : ''}
+        <button class="btn btn-primary" id="mkKey" style="margin-top:10px">Gerar nova chave</button>
+      </div>`;
+    $$('[data-cancel]').forEach(b => b.onclick = async () => { try { await api('/orders/' + b.dataset.cancel, { method: 'DELETE' }); toast('Ordem cancelada.'); await refreshMe(); render(); } catch (e) { toast(e.message); } });
+    $$('[data-delkey]').forEach(b => b.onclick = async () => { await api('/keys/' + b.dataset.delkey, { method: 'DELETE' }); render(); });
+    $('#mkKey').onclick = async () => {
+      try { const { key } = await api('/keys', { method: 'POST' }); await render();
+        $('#newKey').innerHTML = `<div class="keybox">Copie e guarde agora — ela não será mostrada de novo:<br><code>${esc(key)}</code></div>`; }
+      catch (e) { toast(e.message); }
+    };
+  };
+  current = { kind: 'portfolio', refresh: () => {} };
+  await render();
 }
 
 async function pageRanking() {
   const list = await api('/leaderboard');
-  app.innerHTML = `<h1>Ranking</h1><p class="sub">Quem mais lucrou com suas previsões.</p>
+  current = { kind: 'ranking' };
+  app.innerHTML = `<h1>Ranking</h1><p class="sub">Patrimônio = saldo + garantias em ordens + valor das posições pelo preço atual.</p>
     <div class="card">${list.length ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>Jogador</th><th class="num">Patrimônio</th><th class="num">Lucro</th></tr></thead><tbody>
-      ${list.map((u, i) => `<tr><td>${i < 3 ? ['🥇', '🥈', '🥉'][i] : i + 1}</td><td>${esc(u.name)}</td>
-        <td class="num">${fmt(u.total)}</td><td class="num ${u.pnl >= 0 ? 'pos' : 'neg'}">${signed(u.pnl)}</td></tr>`).join('')}
+    ${list.map((u, i) => `<tr><td>${i < 3 ? ['🥇', '🥈', '🥉'][i] : i + 1}</td><td>${esc(u.name)}</td><td class="num">${F(u.total)}</td><td class="num ${cls(u.pnl)}">${SF(u.pnl)}</td></tr>`).join('')}
     </tbody></table></div>` : '<div class="empty">Ainda não há jogadores.</div>'}</div>`;
+}
+
+async function pageNotifications() {
+  if (!me) { location.hash = '#/entrar'; return; }
+  const list = await api('/notifications');
+  await api('/notifications/read', { method: 'POST' }); refreshMe();
+  current = { kind: 'notifications' };
+  app.innerHTML = `<h1>Notificações</h1><div class="card">${list.length ? list.map(n => `<a class="notif ${n.read ? '' : 'unread'}" href="${esc(n.link || '#/')}">
+    <div>${esc(n.text)}</div><div class="small muted">${fmtDT(n.created_at)}</div></a>`).join('') : '<div class="empty">Nenhuma notificação.</div>'}</div>`;
 }
 
 function pageAuth() {
   if (me) { location.hash = '#/'; return; }
+  current = { kind: 'auth' };
   let mode = 'login';
   function render() {
     const reg = mode === 'register';
-    app.innerHTML = `<div class="card auth-box">
-      <h2>${reg ? 'Criar conta' : 'Entrar'}</h2>
+    app.innerHTML = `<div class="card auth-box"><h2>${reg ? 'Criar conta' : 'Entrar'}</h2>
       <p class="sub">${reg ? 'Ganhe 1.000 Fichas para começar.' : 'Bem-vindo de volta!'}</p>
       <form id="authForm">
         ${reg ? '<label for="name">Nome</label><input id="name" required autocomplete="name">' : ''}
         <label for="email">E-mail</label><input id="email" type="email" required autocomplete="email">
         <label for="password">Senha</label><input id="password" type="password" required minlength="6" autocomplete="${reg ? 'new-password' : 'current-password'}">
         <button class="btn btn-primary btn-block" style="margin-top:16px">${reg ? 'Criar conta' : 'Entrar'}</button>
-        <div class="err" id="authErr"></div>
-      </form>
-      <div class="switch">${reg ? 'Já tem conta? <a id="sw">Entrar</a>' : 'Novo por aqui? <a id="sw">Criar conta</a>'}</div>
-    </div>`;
+        <div class="err" id="authErr"></div></form>
+      <div class="switch">${reg ? 'Já tem conta? <a id="sw">Entrar</a>' : 'Novo por aqui? <a id="sw">Criar conta</a>'}</div></div>`;
     $('#sw').onclick = () => { mode = reg ? 'login' : 'register'; render(); };
     $('#authForm').onsubmit = async e => {
       e.preventDefault();
       const body = { email: $('#email').value, password: $('#password').value };
       if (reg) body.name = $('#name').value;
-      try {
-        await api(reg ? '/register' : '/login', { method: 'POST', body });
-        await refreshMe();
-        toast(reg ? 'Conta criada! Você ganhou 1.000 Fichas.' : 'Bem-vindo!');
-        location.hash = '#/';
-      } catch (err) { $('#authErr').textContent = err.message; }
+      try { await api(reg ? '/register' : '/login', { method: 'POST', body }); await refreshMe();
+        toast(reg ? 'Conta criada! Você ganhou 1.000 Fichas.' : 'Bem-vindo!'); history.length > 1 ? history.back() : (location.hash = '#/'); }
+      catch (err) { $('#authErr').textContent = err.message; }
     };
   }
   render();
@@ -278,58 +452,138 @@ function pageAuth() {
 
 async function pageAdmin() {
   if (!me?.is_admin) { app.innerHTML = '<div class="empty">Apenas administradores.</div>'; return; }
-  const markets = await api('/markets');
-  const tomorrow = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 16);
-  app.innerHTML = `
-    <h1>Painel do administrador</h1><p class="sub">Crie, encerre e resolva mercados.</p>
-    <div class="card"><h2>Novo mercado</h2>
-      <form id="newMarket">
-        <label for="t">Pergunta (Sim/Não)</label><input id="t" required placeholder="Ex.: O Corinthians vai vencer o clássico de domingo?">
-        <div class="form-grid">
-          <div><label for="c">Categoria</label><select id="c">${categories.map(c => `<option>${esc(c)}</option>`).join('')}</select></div>
-          <div><label for="d">Encerramento</label><input id="d" type="datetime-local" required value="${tomorrow}"></div>
-          <div><label for="p">Chance inicial do "Sim" (%)</label><input id="p" type="number" min="3" max="97" value="50"></div>
-          <div><label for="l">Liquidez (quanto maior, mais estável o preço)</label><input id="l" type="number" min="10" max="10000" value="100"></div>
-        </div>
-        <label for="desc">Descrição (opcional)</label><textarea id="desc"></textarea>
-        <label for="r">Regras de resolução</label><textarea id="r" placeholder="Explique exatamente quando o resultado será SIM."></textarea>
-        <button class="btn btn-primary" style="margin-top:14px">Criar mercado</button>
-        <div class="err" id="adminErr"></div>
-      </form>
-    </div>
-    <div class="card section"><h2>Mercados</h2><div class="table-wrap"><table>
-      <thead><tr><th>Mercado</th><th>Status</th><th class="num">Sim</th><th>Ações</th></tr></thead><tbody>
-      ${markets.map(m => `<tr><td><a href="#/m/${m.id}">${esc(m.title)}</a></td>
-        <td>${m.status === 'resolved' ? `<span class="badge badge-${m.outcome === 'YES' ? 'yes' : 'no'}">${sideLabel(m.outcome)}</span>` : m.status === 'closed' ? '<span class="badge">Encerrado</span>' : '<span class="badge badge-yes">Aberto</span>'}</td>
-        <td class="num">${fmt(m.yes, 1)}%</td>
-        <td>${m.status === 'resolved' ? '—' : `<div class="admin-row">
-          ${m.status === 'open' ? `<button class="btn btn-ghost" data-close="${m.id}">Encerrar</button>` : ''}
-          <button class="btn btn-yes" data-resolve="${m.id}" data-out="YES">Resolver Sim</button>
-          <button class="btn btn-no" data-resolve="${m.id}" data-out="NO">Resolver Não</button></div>`}</td></tr>`).join('')}
-      </tbody></table></div></div>`;
-
-  $('#newMarket').onsubmit = async e => {
-    e.preventDefault();
-    try {
-      const r = await api('/admin/markets', { method: 'POST', body: {
-        title: $('#t').value, category: $('#c').value, close_at: new Date($('#d').value).toISOString(),
-        initial: $('#p').value, liquidity: $('#l').value, description: $('#desc').value, rules: $('#r').value } });
-      toast('Mercado criado!'); location.hash = '#/m/' + r.id;
-    } catch (err) { $('#adminErr').textContent = err.message; }
-  };
-  app.querySelectorAll('[data-close]').forEach(b => b.onclick = async () => {
-    try { await api(`/admin/markets/${b.dataset.close}/close`, { method: 'POST' }); toast('Mercado encerrado.'); pageAdmin(); } catch (e) { toast(e.message); }
-  });
-  app.querySelectorAll('[data-resolve]').forEach(b => {
-    let armed = false;
-    b.onclick = async () => {
-      if (!armed) { armed = true; b.textContent = 'Confirmar?'; setTimeout(() => { armed = false; b.textContent = `Resolver ${sideLabel(b.dataset.out)}`; }, 3000); return; }
-      try {
-        const r = await api(`/admin/markets/${b.dataset.resolve}/resolve`, { method: 'POST', body: { outcome: b.dataset.out } });
-        toast(`Resolvido! ${r.winners} vencedor(es) receberam ${fmt(r.paid)} Fichas.`); await refreshMe(); pageAdmin();
-      } catch (e) { toast(e.message); }
+  const render = async () => {
+    const [events, stats] = await Promise.all([api('/events'), api('/admin/stats')]);
+    const inAWeek = new Date(Date.now() + 7 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+    app.innerHTML = `
+      <h1>Painel do administrador</h1>
+      <div class="stats">
+        <div class="card stat"><div class="lbl">Usuários</div><div class="val">${nf(stats.users, 0)}</div></div>
+        <div class="card stat"><div class="lbl">Negócios</div><div class="val">${nf(stats.trades, 0)}</div></div>
+        <div class="card stat"><div class="lbl">Contratos negociados</div><div class="val">${nf(stats.volume, 0)}</div></div>
+        <div class="card stat"><div class="lbl">Taxas arrecadadas</div><div class="val">${F(stats.fees)}</div></div>
+        <div class="card stat"><div class="lbl">Ordens abertas</div><div class="val">${nf(stats.openOrders, 0)}</div></div>
+      </div>
+      <div class="card"><h2>Novo evento</h2>
+        <form id="newEv">
+          <label for="t">Título / pergunta</label><input id="t" required placeholder="Ex.: Quem vence o Big Brother 2027?  ou  O Corinthians vence no domingo?">
+          <div class="form-grid">
+            <div><label for="c">Categoria</label><select id="c">${categories.map(c => `<option>${esc(c)}</option>`).join('')}</select></div>
+            <div><label for="d">Encerramento</label><input id="d" type="datetime-local" required value="${inAWeek}"></div>
+            <div><label for="src">Fonte oficial de resolução</label><input id="src" placeholder="Ex.: IBGE, CBF, INMET"></div>
+            <div><label for="rec">Recorrência</label><select id="rec"><option value="none">Nenhuma</option><option value="daily">Diária</option><option value="weekly">Semanal</option></select></div>
+            <div><label for="tf">Taxa taker (%)</label><input id="tf" type="number" step="0.25" min="0" max="20" value="7"></div>
+            <div><label for="mf">Taxa maker (%)</label><input id="mf" type="number" step="0.25" min="0" max="20" value="0"></div>
+            <div><label for="pl">Limite de posição (contratos)</label><input id="pl" type="number" min="1" value="25000"></div>
+          </div>
+          <label>Resultados <span class="muted">(deixe só 1 linha para uma pergunta Sim/Não; várias linhas = vários resultados ou faixas)</span></label>
+          <div id="outs"></div>
+          <button type="button" class="btn btn-ghost" id="addOut">+ Adicionar resultado</button>
+          <label class="check"><input type="checkbox" id="mx" checked> Só um resultado pode ser SIM (exclusivo)</label>
+          <label for="desc">Descrição (opcional)</label><textarea id="desc"></textarea>
+          <label for="r">Regras de resolução</label><textarea id="r" placeholder="Explique exatamente quando o resultado será SIM."></textarea>
+          <button class="btn btn-primary" style="margin-top:14px">Criar evento</button>
+          <div class="err" id="adminErr"></div>
+        </form>
+      </div>
+      <div class="card section"><h2>Mercados</h2><div class="table-wrap"><table>
+        <thead><tr><th>Mercado</th><th>Situação</th><th class="num">Chance</th><th>Ações</th></tr></thead><tbody>
+        ${events.flatMap(e => e.markets.map(m => `<tr><td><a href="#/mercado/${m.id}" class="link">${esc(e.title)}${e.markets.length > 1 ? ' — ' + esc(m.title) : ''}</a></td>
+          <td>${statusBadge(m)}</td><td class="num">${m.chance}%</td>
+          <td>${m.status === 'settled' ? '—' : `<div class="admin-row">
+            ${m.status === 'open' ? `<button class="btn btn-ghost" data-act="close" data-id="${m.id}">Encerrar</button>
+              <button class="btn btn-ghost" data-act="pause" data-v="${m.paused ? 0 : 1}" data-id="${m.id}">${m.paused ? 'Retomar' : 'Pausar'}</button>` : ''}
+            <button class="btn btn-ghost" data-act="review" data-v="${m.under_review ? 0 : 1}" data-id="${m.id}">${m.under_review ? 'Tirar de revisão' : 'Em revisão'}</button>
+            <button class="btn btn-yes" data-act="settle" data-out="YES" data-id="${m.id}">Liquidar Sim</button>
+            <button class="btn btn-no" data-act="settle" data-out="NO" data-id="${m.id}">Liquidar Não</button></div>`}</td></tr>`)).join('')}
+        </tbody></table></div></div>`;
+    const outs = $('#outs');
+    const addOut = (title = '', price = 50) => {
+      const row = document.createElement('div'); row.className = 'outrow';
+      row.innerHTML = `<input class="ot" placeholder="Nome do resultado (ex.: Flamengo, ou 'Abaixo de R$ 5,00')" value="${esc(title)}">
+        <input class="op" type="number" min="3" max="97" value="${price}" title="Chance inicial (%)"><span class="muted">%</span>
+        <button type="button" class="btn btn-ghost btn-sm">✕</button>`;
+      row.querySelector('button').onclick = () => row.remove();
+      outs.appendChild(row);
     };
-  });
+    addOut(); $('#addOut').onclick = () => addOut();
+    $('#newEv').onsubmit = async e => {
+      e.preventDefault();
+      const rows = $$('.outrow').map(r => ({ title: r.querySelector('.ot').value.trim(), price: +r.querySelector('.op').value })).filter(r => r.title);
+      const single = rows.length <= 1;
+      try {
+        const r = await api('/admin/events', { method: 'POST', body: {
+          title: $('#t').value, category: $('#c').value, close_at: new Date($('#d').value).toISOString(),
+          source: $('#src').value, recurrence: $('#rec').value, taker_fee_rate: +$('#tf').value / 100, maker_fee_rate: +$('#mf').value / 100,
+          position_limit: +$('#pl').value, mutually_exclusive: $('#mx').checked, description: $('#desc').value, rules: $('#r').value,
+          outcomes: single ? [] : rows, initial_price: rows[0]?.price || 50 } });
+        toast('Evento criado!'); location.hash = '#/evento/' + r.id;
+      } catch (err) { $('#adminErr').textContent = err.message; }
+    };
+    $$('[data-act]').forEach(b => {
+      let armed = false;
+      b.onclick = async () => {
+        const id = b.dataset.id, act = b.dataset.act;
+        if ((act === 'settle' || act === 'close') && !armed) {
+          armed = true; const old = b.textContent; b.textContent = 'Confirmar?'; setTimeout(() => { armed = false; b.textContent = old; }, 3000); return;
+        }
+        try {
+          if (act === 'close') await api(`/admin/markets/${id}/close`, { method: 'POST' });
+          if (act === 'pause') await api(`/admin/markets/${id}/pause`, { method: 'POST', body: { paused: b.dataset.v === '1' } });
+          if (act === 'review') await api(`/admin/markets/${id}/review`, { method: 'POST', body: { under_review: b.dataset.v === '1' } });
+          if (act === 'settle') { const r = await api(`/admin/markets/${id}/settle`, { method: 'POST', body: { outcome: b.dataset.out } });
+            toast(`Liquidado. ${r.winners} vencedor(es) receberam ${F(r.paid)} Fichas${r.cascaded ? `; ${r.cascaded} outro(s) resultado(s) liquidado(s) como Não` : ''}.`); }
+          await refreshMe(); render();
+        } catch (e) { toast(e.message); }
+      };
+    });
+  };
+  current = { kind: 'admin', refresh: () => {} };
+  await render();
+}
+
+function pageHelp() {
+  current = { kind: 'help' };
+  app.innerHTML = `<div class="card section prose">
+    <h1>Como funciona</h1>
+    <p>O Palpita é um <b>mercado de previsão</b> que segue as mesmas regras de negociação da Kalshi, usando apenas <b>Fichas virtuais</b>, que não podem ser compradas nem trocadas por dinheiro ou prêmios.</p>
+    <h2>Contratos</h2>
+    <ul><li>Cada mercado tem contratos de <b>Sim</b> e de <b>Não</b>. O contrato vencedor paga <b>100¢ (1 Ficha)</b>; o perdedor, 0.</li>
+      <li>O preço vai de 1¢ a 99¢ e indica a chance que o mercado dá para o resultado. Sim a 30¢ = 30% de chance.</li>
+      <li>Você pode vender antes do fim pelo preço do momento.</li></ul>
+    <h2>Livro de ofertas</h2>
+    <ul><li>Você negocia com <b>outras pessoas</b>. Toda ordem é uma compra de Sim ou de Não: <b>vender Sim a 60¢ é o mesmo que comprar Não a 40¢</b>.</li>
+      <li>Uma compra de Sim a p¢ casa com uma compra de Não a q¢ quando <b>p + q ≥ 100</b>. O negócio sai no preço da ordem que já estava no livro.</li>
+      <li><b>Ordem limitada</b>: você escolhe o preço; o que não executar fica no livro esperando. <b>A mercado</b>: executa na hora com as melhores ofertas disponíveis.</li>
+      <li>Prioridade: melhor preço primeiro; no mesmo preço, a ordem mais antiga.</li>
+      <li>Se você tem Sim e compra Não (ou o contrário), os pares se fecham e você recebe 100¢ por par na hora.</li>
+      <li>Um <b>formador de mercado</b> automático mantém ofertas dos dois lados para sempre haver com quem negociar.</li></ul>
+    <h2>Garantia (colateral)</h2>
+    <p>Ao colocar uma ordem limitada de compra, o valor máximo (preço × contratos) fica travado como garantia. Ao executar ou cancelar, o que sobrar volta para o seu saldo. Vendas de contratos que você já tem não travam garantia.</p>
+    <h2>Taxas (fórmula da Kalshi)</h2>
+    <p><code>taxa = arredondar_para_cima(taxa × C × P × (1 − P))</code>, com C = contratos e P = preço em Fichas (0,01 a 0,99).</p>
+    <ul><li><b>Taker</b> (executa na hora contra o livro): 7%. Ex.: 100 contratos a 50¢ → 1,75 Ficha.</li>
+      <li><b>Maker</b> (sua ordem estava no livro): 0% na maioria dos mercados; alguns podem ter taxa de maker.</li>
+      <li>Ordens que não executam e cancelamentos não pagam taxa.</li></ul>
+    <h2>Eventos, resultados e faixas</h2>
+    <p>Um evento pode ter vários resultados (ex.: "Quem será campeão?") ou faixas (ex.: "Dólar entre R$ 5,50 e R$ 5,99"). Cada resultado é um mercado Sim/Não próprio. Em eventos exclusivos, quando um resultado é confirmado como Sim, os outros são liquidados como Não.</p>
+    <h2>Regras e limites</h2>
+    <ul><li><b>Limite de posição</b>: cada mercado define o máximo de contratos por pessoa (padrão 25.000).</li>
+      <li>Cada mercado tem <b>regras de resolução</b> e uma <b>fonte oficial</b>. O resultado pode ficar <b>em revisão</b> antes da liquidação.</li>
+      <li>A negociação <b>encerra automaticamente</b> no horário; as ordens abertas são canceladas e as garantias devolvidas.</li>
+      <li>A administração pode <b>pausar</b> um mercado em caso de problema.</li>
+      <li>Mercados podem ser <b>recorrentes</b> (diários ou semanais): ao encerrar, a próxima edição abre sozinha.</li></ul>
+    <h2>API para desenvolvedores</h2>
+    <p>Gere uma chave na <a href="#/carteira" class="link">Carteira</a> e envie <code>Authorization: Bearer SUA_CHAVE</code>. Valores em centavos de Ficha.</p>
+    <pre>GET    /api/events                       eventos e mercados
+GET    /api/markets/{id}                 mercado, livro, histórico
+GET    /api/markets/{id}/book            livro de ofertas
+POST   /api/orders                       {"marketId","side":"YES|NO","action":"BUY|SELL","type":"limit|market","price","qty"}
+GET    /api/orders?status=open           suas ordens
+DELETE /api/orders/{id}                  cancelar
+GET    /api/portfolio                    saldo, posições, negócios
+GET    /api/stream                       eventos em tempo real (SSE)</pre>
+  </div>`;
 }
 
 // ---------- roteador ----------
@@ -337,13 +591,18 @@ async function route() {
   const hash = location.hash.slice(1) || '/';
   const [path, query] = hash.split('?');
   const params = new URLSearchParams(query || '');
-  document.querySelectorAll('[data-nav]').forEach(a => a.classList.toggle('active',
-    (a.dataset.nav === 'home' && (path === '/' || path.startsWith('/m/'))) || path === '/' + a.dataset.nav));
+  current = null; if (chart) { chart.destroy(); chart = null; }
+  $$('[data-nav]').forEach(a => a.classList.toggle('active',
+    (a.dataset.nav === 'home' && (path === '/' || path.startsWith('/mercado') || path.startsWith('/evento'))) || path === '/' + a.dataset.nav));
   try {
+    let m;
     if (path === '/') await pageHome(params);
-    else if (path.startsWith('/m/')) await pageMarket(parseInt(path.slice(3), 10));
+    else if ((m = path.match(/^\/evento\/(\d+)$/))) await pageEvent(+m[1]);
+    else if ((m = path.match(/^\/mercado\/(\d+)$/))) await pageMarket(+m[1], params);
     else if (path === '/carteira') await pagePortfolio();
     else if (path === '/ranking') await pageRanking();
+    else if (path === '/notificacoes') await pageNotifications();
+    else if (path === '/como-funciona') pageHelp();
     else if (path === '/entrar') pageAuth();
     else if (path === '/admin') await pageAdmin();
     else app.innerHTML = '<div class="empty">Página não encontrada.</div>';
@@ -354,5 +613,5 @@ async function route() {
 window.addEventListener('hashchange', route);
 (async () => {
   try { categories = await api('/categories'); await refreshMe(); } catch {}
-  route();
+  route(); connectStream();
 })();

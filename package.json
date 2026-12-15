@@ -1,11 +1,12 @@
 {
   "name": "palpita",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Palpita — plataforma de mercados de previsão com Fichas virtuais",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "test": "node --test test/"
   },
   "author": "",
   "license": "UNLICENSED",

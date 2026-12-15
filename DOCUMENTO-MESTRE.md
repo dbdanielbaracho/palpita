@@ -1,6 +1,6 @@
 # DOCUMENTO MESTRE — Palpita
 
-> Registro oficial do projeto: o que foi feito, como funciona, onde está, e o que vem depois.
+> Registro oficial do projeto: o que foi feito, como funciona, onde está e o que vem depois.
 > **Atualize este documento a cada mudança importante** (seção "Histórico de mudanças").
 
 ---
@@ -10,8 +10,9 @@
 | Item | Valor |
 |---|---|
 | **Nome** | Palpita (nome provisório) |
-| **O que é** | Plataforma de mercados de previsão inspirada no funcionamento da Kalshi, com marca e visual próprios |
-| **Moeda** | Somente **Fichas virtuais**, sem valor monetário. Não há dinheiro real. |
+| **O que é** | Plataforma de mercados de previsão que reproduz a **lógica de negócio da Kalshi** (livro de ofertas, ordens, taxas, eventos, liquidação), com marca e visual próprios |
+| **Versão atual** | **2.0** — livro de ofertas no modelo da Kalshi |
+| **Moeda** | Somente **Fichas virtuais**: não podem ser compradas nem trocadas por dinheiro ou prêmios |
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (privado) |
 | **Hospedagem** | Railway (projeto `palpita`), com deploy automático a cada push na branch `main` |
@@ -19,43 +20,106 @@
 | **Início** | 15/12/2026 |
 
 ### Aviso legal / regulatório
-- Operar mercados de previsão **com dinheiro real** é atividade regulada (nos EUA, a Kalshi é autorizada pela CFTC). No Brasil, isso exigiria análise jurídica e autorização dos órgãos competentes **antes** de qualquer mudança nesse sentido.
+- Operar mercados de previsão **com dinheiro real** é atividade regulada. Nos EUA, a Kalshi é autorizada pela CFTC.
+- **Situação no Brasil (pesquisada em 15/12/2026):** desde abril de 2026, uma resolução do Conselho Monetário Nacional proíbe mercados de previsão com dinheiro sobre esportes, eleições e outros eventos não econômicos. Só ficaram permitidos contratos ligados a indicadores econômicos e financeiros (índices de preços, juros, câmbio). O governo bloqueou 27 plataformas, entre elas a Kalshi e a Polymarket.
+- **Conclusão:** o Palpita continua só com Fichas virtuais. Qualquer mudança nisso exige um advogado **antes**.
 - O Palpita **não usa o nome, o logo nem o visual da Kalshi**. É uma marca própria.
-- **Situação no Brasil (pesquisada em 15/12/2026):** desde abril de 2026, uma resolução do Conselho Monetário Nacional proíbe mercados de previsão com dinheiro sobre esportes, eleições e outros eventos não econômicos. Só ficaram permitidos contratos ligados a indicadores econômicos e financeiros (índices de preços, juros, câmbio). O governo bloqueou 27 plataformas, entre elas a Kalshi e a Polymarket. **Conclusão:** o Palpita deve continuar só com Fichas virtuais, que não podem ser compradas nem trocadas por dinheiro ou prêmios. Qualquer mudança nisso exige um advogado antes.
 
 ---
 
-## 2. Funcionalidades (versão 1.0)
+## 2. Regras de negócio (iguais às da Kalshi)
 
-1. **Cadastro e login** com e-mail e senha. Cada usuário novo ganha **1.000 Fichas**.
-2. **Página inicial** com mercados em cards, filtráveis por categoria: Esportes, Política, Economia, Entretenimento, Música, Clima. Cada card mostra a chance do "Sim", o volume e a data de encerramento.
-3. **Página do mercado**:
-   - Gráfico da probabilidade ao longo do tempo
-   - Regras de resolução
-   - Atividade recente (últimas negociações)
-   - Painel para **comprar ou vender** contratos de Sim/Não, com prévia do custo, do preço médio e do ganho possível antes de confirmar
-4. **Preço automático (LMSR)**: o preço sobe quando compram "Sim" e cai quando compram "Não". Os preços de Sim e Não sempre somam 100¢.
-5. **Carteira**: saldo, valor em posições, patrimônio total, lucro/prejuízo, posições abertas e histórico de operações.
-6. **Ranking** dos 50 usuários com maior lucro.
-7. **Painel do administrador**: criar mercados, encerrar a negociação e resolver como Sim ou Não. A resolução **paga os vencedores automaticamente**.
-8. **Design**: tema claro/escuro, responsivo, com menu inferior no celular. Verde = Sim, vermelho = Não.
-9. **10 mercados de exemplo** em português, criados automaticamente quando o banco está vazio.
+### 2.1 Contratos
+- Cada **mercado** é uma pergunta Sim/Não. O contrato vencedor paga **100¢ (1 Ficha)**; o perdedor, **0¢**.
+- O preço vai de **1¢ a 99¢** e representa a probabilidade.
+- Os valores são guardados em **centavos de Ficha** (números inteiros), sem arredondamentos escondidos.
+
+### 2.2 Livro de ofertas (CLOB)
+- Só existem **ordens de compra de Sim** e **ordens de compra de Não**.
+- **Vender Sim a p¢ = comprar Não a (100 − p)¢.** Na tela, o usuário vê "Vender"; internamente vira a compra do lado oposto, como na Kalshi.
+- Uma compra de Sim a **p** casa com uma compra de Não a **q** quando **p + q ≥ 100**.
+- **Prioridade preço-tempo:** melhor preço primeiro; no mesmo preço, a ordem mais antiga.
+- **Preço do negócio:** o da ordem que já estava no livro (**maker**). Quem chega (**taker**) pode pagar menos que o seu limite.
+- **Auto-negociação bloqueada:** uma ordem nunca casa com outra do mesmo usuário.
+- Na tela, o livro mostra **"Compras de Sim"** (ordens de Sim) e **"Vendas de Sim"** (ordens de Não convertidas: 100 − preço).
+
+### 2.3 Tipos de ordem
+| Tipo | Como funciona |
+|---|---|
+| **Limitada** | O usuário define o preço máximo (compra) ou mínimo (venda). O que executar na hora executa; o resto fica no livro até executar, ser cancelado ou o mercado fechar. |
+| **A mercado** | Executa na hora contra as melhores ofertas, até a quantidade pedida. O que não encontrar oferta é cancelado. Sem nenhuma oferta, é recusada. |
+
+### 2.4 Colateral (garantia total)
+- Ordem limitada de compra: **preço × contratos** fica travado do saldo até executar ou ser cancelada.
+- **Venda coberta** (quem já tem o contrato e vende) não trava garantia. A cobertura é controlada para que a mesma posição não cubra duas vendas.
+- Ao executar a um preço melhor que o limite, ou ao cancelar, a diferença volta para o saldo.
+- Saldo nunca fica negativo: toda movimentação é verificada de forma atômica no banco.
+
+### 2.5 Netting (compensação)
+- Quem tem Sim e compra Não (ou o contrário) **fecha pares**: cada par vale 100¢ garantidos e é pago na hora.
+- O lucro realizado de cada par é calculado e guardado na posição.
+
+### 2.6 Taxas (fórmula da Kalshi)
+```
+taxa = arredondar_para_cima( taxa% × C × P × (1 − P) )
+```
+C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no centavo.
+- **Taker** (executa na hora contra o livro): **7%** (padrão).
+- **Maker** (ordem que estava no livro): **0%** (padrão). Configurável por mercado, por exemplo 1,75% como em algumas séries da Kalshi.
+- Sem taxa para ordens que não executam e para cancelamentos.
+- Exemplo: 100 contratos a 50¢ como taker = 0,07 × 100 × 0,5 × 0,5 = **1,75 Ficha**.
+
+### 2.7 Eventos, resultados múltiplos e faixas
+- Um **evento** agrupa um ou mais mercados.
+  - 1 mercado = pergunta Sim/Não simples.
+  - Vários mercados = vários resultados (ex.: "Quem será campeão?") ou faixas (ex.: "Dólar entre R$ 5,50 e R$ 5,99").
+- **Evento exclusivo:** quando um resultado é liquidado como Sim, todos os outros são liquidados automaticamente como Não.
+
+### 2.8 Limites, ciclo de vida e resolução
+- **Limite de posição** por usuário e por mercado (padrão: **25.000 contratos**, configurável). Conta posição + ordens abertas.
+- **Estados do mercado:** `aberto` → `encerrado` → `liquidado`. Também pode estar **pausado** (negociação suspensa, ordens canceladas) ou **em revisão** (resultado sendo verificado).
+- **Encerramento automático** no horário: um agendador roda a cada 30 s, fecha o mercado, cancela as ordens abertas e devolve as garantias.
+- **Regras de resolução** e **fonte oficial** em cada mercado.
+- **Liquidação:** paga 100¢ por contrato vencedor, zera as posições, registra o resultado e notifica os usuários.
+- **Mercados recorrentes** (diários ou semanais): ao encerrar, a próxima edição é criada automaticamente.
+
+### 2.9 Formador de mercado (liquidez)
+- Um usuário robô ("Formador de Mercado") mantém **3 níveis de ofertas de cada lado** (1¢, 3¢ e 6¢ de distância do preço justo; 60, 120 e 250 contratos).
+- O **preço justo** é o último preço negociado (ou a chance inicial do mercado).
+- As ofertas são renovadas 3 segundos depois de cada negócio e a cada 90 segundos.
+- O robô não aparece no ranking, não faz login e não tem limite de posição.
+- Para desligar: variável `BOT_ENABLED=false` no Railway.
+
+### 2.10 O que NÃO foi copiado (e por quê)
+| Item da Kalshi | Motivo |
+|---|---|
+| Dinheiro real, depósitos e saques | Proibido no Brasil para esses temas; exige autorização |
+| Verificação de identidade (KYC) | Só faz sentido com dinheiro real |
+| Câmara de compensação regulada | Estrutura legal da Kalshi nos EUA |
 
 ---
 
-## 3. Como funciona a economia do jogo
+## 3. Funcionalidades da plataforma
 
-- Cada **contrato** paga **1 Ficha (100¢)** se acertar e **0** se errar.
-- O **preço** de um contrato (de 1¢ a 99¢) é a probabilidade que o mercado dá para aquele resultado.
-- Exemplo: "Sim" a 30¢. Comprar 10 contratos custa cerca de 3 Fichas. Se der Sim, você recebe 10 Fichas.
-- Dá para **vender antes do fim** pelo preço do momento, realizando lucro ou limitando o prejuízo.
-
-### Formador de mercado LMSR (arquivo `lmsr.js`)
-- Função de custo: `C(qSim, qNão) = b · ln(e^(qSim/b) + e^(qNão/b))`
-- Preço do Sim: `p = e^(qSim/b) / (e^(qSim/b) + e^(qNão/b))`
-- Custo de comprar `n` contratos = `C(depois) − C(antes)`
-- **`b` = liquidez**: quanto maior, menos o preço se move a cada ordem. O padrão é 100, e o admin pode mudar ao criar um mercado.
-- A probabilidade inicial de cada mercado é definida pelo admin (entre 3% e 97%).
+1. **Cadastro e login** (e-mail e senha). Cada novo usuário ganha **1.000 Fichas** e uma notificação de boas-vindas.
+2. **Página inicial** com eventos por categoria (Esportes, Política, Economia, Entretenimento, Música, Clima): chance, preço de compra de Sim/Não e volume.
+3. **Página do evento** (vários resultados): lista de resultados com chance e botões Sim/Não.
+4. **Página do mercado:**
+   - Chance atual, melhor compra/venda e gráfico do histórico de preço
+   - **Livro de ofertas** (clicar num preço preenche a ordem)
+   - Painel de ordem: Comprar/Vender, Sim/Não, Limitada/A mercado, preço, quantidade e **prévia** (quanto executa, preço médio, taxa, quanto fica no livro, garantia, quanto recebe se acertar)
+   - Suas ordens abertas (com cancelamento) e sua posição (custo médio, lucro realizado)
+   - Regras, fonte oficial, taxas e limite de posição
+   - Negócios recentes e comentários
+5. **Tempo real:** preços, livro e negócios atualizam sozinhos (Server-Sent Events).
+6. **Carteira:** saldo disponível, garantia em ordens, valor das posições, patrimônio, lucro/prejuízo, taxas pagas, posições, ordens abertas, histórico de negócios (taker/maker), liquidações e chaves de API.
+7. **Ranking:** patrimônio = saldo + garantias + posições pelo preço atual.
+8. **Notificações:** ordem executada, mercado liquidado, boas-vindas.
+9. **Comentários** em cada evento.
+10. **Como funciona:** página com todas as regras e a documentação da API.
+11. **Painel do administrador:** estatísticas; criar evento (resultados/faixas, exclusividade, taxas taker/maker, limite de posição, recorrência, fonte, regras); encerrar, pausar/retomar, marcar em revisão e liquidar Sim/Não.
+12. **API para desenvolvedores** com chaves (`Authorization: Bearer plp_...`), até 5 por usuário, guardadas só como hash.
+13. Tema claro/escuro e layout para celular.
 
 ---
 
@@ -64,169 +128,154 @@
 | Camada | Tecnologia |
 |---|---|
 | Servidor | Node.js 20+ com Express 5 |
-| Banco de dados | PostgreSQL (serviço Postgres do Railway) |
-| Autenticação | Senhas com bcrypt e sessão por cookie JWT httpOnly (30 dias) |
+| Banco | PostgreSQL (serviço Postgres do Railway) |
+| Autenticação | bcrypt + cookie JWT httpOnly (30 dias) ou chave de API |
+| Tempo real | Server-Sent Events (`/api/stream`) |
 | Frontend | HTML + CSS + JavaScript puro (SPA com rotas `#/`), sem etapa de build |
-| Gráficos | Chart.js (servido pelo próprio servidor em `/vendor/chart.js`) |
+| Gráficos | Chart.js servido pelo próprio servidor (`/vendor/chart.js`) |
+| Testes | `node --test` (18 testes de ponta a ponta do motor) |
 
 ### Estrutura de arquivos
 ```
 palpita/
-├── server.js            # API e servidor web
-├── db.js                # conexão, criação das tabelas e mercados de exemplo
-├── lmsr.js              # matemática de preços (LMSR)
-├── package.json
+├── server.js            # API, autenticação, tempo real, agendador
+├── engine.js            # MOTOR: casamento de ordens, colateral, netting, taxas, liquidação
+├── bot.js               # robô formador de mercado
+├── db.js                # tabelas, migração v1→v2, eventos de exemplo
 ├── public/
-│   ├── index.html       # casca do site
-│   ├── styles.css       # visual (claro/escuro, responsivo)
+│   ├── index.html
+│   ├── styles.css
 │   └── app.js           # todas as telas
+├── test/engine.test.js  # testes do motor
 └── DOCUMENTO-MESTRE.md  # este documento
 ```
 
-### Banco de dados (criado automaticamente ao iniciar)
+### Banco de dados (criado/migrado automaticamente ao iniciar)
 | Tabela | Conteúdo |
 |---|---|
-| `users` | nome, e-mail, hash da senha, saldo, se é admin |
-| `markets` | pergunta, regras, categoria, encerramento, status (`open`/`closed`/`resolved`), resultado, quantidades LMSR, liquidez, volume |
-| `positions` | contratos que cada usuário tem em cada lado de cada mercado, com o custo |
-| `trades` | histórico de compras, vendas e pagamentos |
-| `price_history` | probabilidade do Sim ao longo do tempo (usada no gráfico) |
+| `meta` | versão do esquema (atual: 2) |
+| `users` | nome, e-mail, hash da senha, saldo (centavos), admin, robô |
+| `api_keys` | hash da chave, prefixo, último uso |
+| `events` | título, descrição, categoria, exclusivo |
+| `markets` | evento, resultado, regras, fonte, encerramento, estado, pausado, em revisão, resultado final, preço inicial/último, volume, taxas, limite de posição, recorrência |
+| `orders` | usuário, mercado, lado, preço, quantidade, restante, parte coberta, garantia travada, tipo, estado |
+| `positions` | contratos e custo de Sim e de Não, lucro realizado, taxas pagas |
+| `trades` | taker, maker, lado do agressor, preço do Sim, quantidade, taxas |
+| `price_history` | histórico de preço (gráfico) |
+| `settlements` | pagamentos de cada liquidação |
+| `notifications` | avisos para o usuário |
+| `comments` | comentários por evento |
 
 ### API
 | Método | Rota | Descrição |
 |---|---|---|
-| POST | `/api/register` | criar conta |
-| POST | `/api/login` / `/api/logout` | entrar / sair |
-| GET | `/api/me` | usuário logado |
-| GET | `/api/markets` | lista de mercados |
-| GET | `/api/markets/:id` | detalhes, histórico de preço, atividade e posição do usuário |
-| GET | `/api/markets/:id/quote` | prévia de custo/valor de uma ordem |
-| POST | `/api/markets/:id/trade` | comprar ou vender (`side`: YES/NO, `action`: BUY/SELL, `shares`) |
-| GET | `/api/portfolio` | carteira do usuário |
+| POST | `/api/register`, `/api/login`, `/api/logout` | conta |
+| GET | `/api/me` | usuário, saldo, garantias, notificações não lidas |
+| GET | `/api/events` · `/api/events/:id` | eventos com mercados (e comentários) |
+| POST | `/api/events/:id/comments` | comentar |
+| GET | `/api/markets/:id` | mercado, livro, histórico, negócios, posição e ordens do usuário |
+| GET | `/api/markets/:id/book` | livro de ofertas |
+| GET | `/api/markets/:id/quote` | prévia de ordem (`side`, `action`, `type`, `price`, `qty`) |
+| POST | `/api/orders` | `{marketId, side: YES/NO, action: BUY/SELL, type: limit/market, price, qty}` |
+| GET | `/api/orders?status=open\|filled\|cancelled` | suas ordens |
+| DELETE | `/api/orders/:id` | cancelar |
+| GET | `/api/portfolio` | carteira completa |
 | GET | `/api/leaderboard` | ranking |
-| POST | `/api/admin/markets` | (admin) criar mercado |
-| POST | `/api/admin/markets/:id/close` | (admin) encerrar negociação |
-| POST | `/api/admin/markets/:id/resolve` | (admin) resolver e pagar vencedores |
+| GET/POST | `/api/notifications`, `/api/notifications/read` | notificações |
+| GET/POST/DELETE | `/api/keys` | chaves de API |
+| GET | `/api/stream` | tempo real (SSE) |
+| POST | `/api/admin/events` | (admin) criar evento |
+| POST | `/api/admin/markets/:id/close`, `/pause`, `/review`, `/settle` | (admin) ciclo de vida |
+| GET | `/api/admin/stats` | (admin) estatísticas |
 
-### Segurança aplicada
-- Senhas guardadas apenas como hash bcrypt
-- Cookie de sessão `httpOnly`, `SameSite=Lax` e `Secure` em produção
-- Todas as consultas SQL são parametrizadas (protege contra SQL injection)
-- Todo texto exibido é escapado (protege contra XSS)
-- Operações de saldo dentro de transações com bloqueio de linha (`FOR UPDATE`), o que evita saldo negativo ou duplicado
-- Cabeçalhos de segurança: `X-Content-Type-Options`, `X-Frame-Options` e `Referrer-Policy`
+### Segurança
+- Senhas só como hash bcrypt; chaves de API só como hash SHA-256
+- Cookie `httpOnly`, `SameSite=Lax` e `Secure` em produção
+- Limite de 20 tentativas de login/cadastro a cada 15 minutos por IP
+- SQL sempre parametrizado; todo texto exibido é escapado (XSS)
+- Operações de negociação serializadas com trava do banco (`pg_advisory_xact_lock`) e transações: sem saldo duplicado nem negativo
+- Cabeçalhos `X-Content-Type-Options`, `X-Frame-Options` e `Referrer-Policy`
 
 ---
 
-## 5. Variáveis de ambiente
+## 5. Variáveis de ambiente (Railway)
 
 | Variável | Para que serve |
 |---|---|
-| `DATABASE_URL` | conexão com o Postgres (no Railway: `${{Postgres.DATABASE_URL}}`) |
-| `JWT_SECRET` | chave secreta das sessões (gerada aleatoriamente, configurada no Railway) |
-| `ADMIN_EMAIL` | e-mail(s) que viram administrador ao se cadastrar/entrar (separados por vírgula) |
-| `NODE_ENV` | `production` no Railway |
-| `PORT` | definida automaticamente pelo Railway |
+| `DATABASE_URL` | `${{Postgres.DATABASE_URL}}` |
+| `JWT_SECRET` | chave secreta das sessões (aleatória, já configurada) |
+| `ADMIN_EMAIL` | e-mail(s) administradores, separados por vírgula |
+| `NODE_ENV` | `production` |
+| `BOT_ENABLED` | opcional; `false` desliga o robô formador de mercado |
 
 > Nunca coloque valores secretos neste documento nem no código.
 
 ---
 
-## 6. Deploy (Railway)
+## 6. Deploy
 
-- **Projeto Railway:** `palpita`
-- **Serviços:** `palpita` (o app, conectado ao GitHub, branch `main`) e `Postgres` (o banco)
-- **Deploy automático:** todo `git push` na `main` publica uma nova versão
-- **Endereço público:** https://palpita-production.up.railway.app
-- **Região:** sfo (EUA, oeste)
-- **Primeiro deploy:** 15/12/2026, commit `e02ad32`, status SUCCESS. Banco criado com os 10 mercados de exemplo.
-- **Admin configurado:** o e-mail do dono (ver variável `ADMIN_EMAIL` no Railway)
-
-### Como virar administrador
-1. Abra o site e clique em **Entrar**, depois em **Criar conta**
-2. Cadastre-se com o e-mail definido em `ADMIN_EMAIL`
-3. O menu **Admin** aparece no topo
-
-### Rodar no computador (opcional)
-```bash
-npm install
-DATABASE_URL=postgresql://usuario:senha@localhost:5432/palpita ADMIN_EMAIL=seu@email.com npm start
-# abre em http://localhost:3000
-```
+- **Projeto Railway:** `palpita` (região sfo), com os serviços `palpita` (app, ligado ao GitHub `main`) e `Postgres`
+- **Endereço:** https://palpita-production.up.railway.app
+- Todo `git push` na `main` publica uma nova versão.
+- **Admin:** cadastre-se no site com o e-mail definido em `ADMIN_EMAIL` (o do dono). O menu **Admin** aparece no topo.
+- **Rodar no computador:**
+  ```bash
+  npm install
+  DATABASE_URL=postgresql://usuario:senha@localhost:5432/palpita ADMIN_EMAIL=seu@email.com npm start
+  # testes (com o servidor rodando em BOT_ENABLED=false e banco novo):
+  BASE=http://localhost:3000 npm test
+  ```
 
 ---
 
-## 7. Testes realizados (15/12/2026)
+## 7. Testes realizados
 
-Testado localmente com PostgreSQL 16:
-- [x] Criação automática das tabelas e dos 10 mercados de exemplo
-- [x] Cadastro, login e criação automática do admin pelo `ADMIN_EMAIL`
-- [x] Prévia de custo (quote) igual ao custo cobrado na compra
-- [x] Compra de Sim e de Não com o preço movendo corretamente
-- [x] Venda parcial de contratos
-- [x] Bloqueio de venda acima do que o usuário possui
-- [x] Bloqueio de compra sem saldo suficiente
-- [x] Bloqueio de rotas de admin para usuário comum
-- [x] Resolução paga os vencedores e zera as posições
-- [x] Bloqueio de negociar em mercado resolvido e de resolver duas vezes
-- [x] Ranking e carteira com lucro/prejuízo corretos
-- [x] Telas conferidas no computador e no celular
+### v2.0 (15/12/2026): 18 testes automáticos, todos passando
+Cadastro e saldo inicial · ordem limitada com garantia travada · ordem a mercado no preço do maker com taxa de taker correta · ordem que cruza com preço melhor e resto no livro · bloqueio de venda acima do que se tem · venda coberta sem garantia · netting pagando 100¢ por par · cancelamento devolvendo a garantia · saldo insuficiente · limite de posição · ordem a mercado sem ofertas · só admin liquida · liquidação paga vencedores e devolve garantias · **soma zero: o total dos saldos é igual ao inicial menos as taxas** · mercado liquidado não aceita ordens · evento exclusivo liquida os outros como Não · pausa bloqueia negociação · chave de API · evento com vários resultados e taxa de maker · comentários e notificações.
 
-**Bugs encontrados e corrigidos nos testes:**
-1. Erro de tipo no SQL ao pagar vencedores na resolução
-2. Posições já pagas eram contadas duas vezes no patrimônio. Agora são zeradas ao resolver.
-3. Rota coringa incompatível com o Express 5 (`*` virou `/{*splat}`)
+Também testado:
+- Robô formador de mercado montando o livro e se reposicionando depois de negócios
+- Encerramento automático + criação da próxima edição de um mercado recorrente
+- Navegador real: cadastro, compra a mercado, venda limitada, cancelamento e notificações, sem erros no console
+- Telas no computador e no celular
+
+### v1.0 (15/12/2026)
+Testes da versão com formador automático (LMSR). Ver histórico.
 
 ---
 
-## 8. Comparação com as regras de negócio da Kalshi (para a Fase 2)
-
-O pedido do dono é que **todas as regras e toda a lógica de negócio** fiquem iguais às da Kalshi, não só o site. Situação atual:
-
-| Regra da Kalshi | Kalshi | Palpita v1.0 | Fase 2 |
-|---|---|---|---|
-| Contrato binário que paga 1 (100¢) se acertar | Sim | ✅ Igual | — |
-| Preço de 1¢ a 99¢ = probabilidade | Sim | ✅ Igual | — |
-| Sim + Não somam 100¢ | Sim | ✅ Igual | — |
-| Vender antes do fim | Sim | ✅ Igual | — |
-| **Livro de ofertas entre usuários** (CLOB) | Sim: quem compra negocia com quem vende | ❌ Usa formador automático (LMSR) | Motor de casamento de ordens |
-| **Ordens limitadas** (escolher o preço e esperar) | Sim | ❌ Só ordem a mercado | Ordens limitadas, cancelamento, ordens em espera |
-| **Taxa de negociação** | Taker: 7% × contratos × P × (1−P), arredondada para cima. Maker: 1,75%, cobrada só quando a ordem executa | ❌ Sem taxa | Mesma fórmula, cobrada em Fichas |
-| **Eventos com vários resultados** (ex.: "Quem será campeão?") | Sim: um evento agrupa vários mercados | ❌ Só Sim/Não isolado | Eventos e mercados agrupados |
-| **Contratos escalares/faixas** (ex.: "Dólar entre R$5,40 e R$5,60") | Sim | ❌ | Mercados por faixa |
-| **Limite de posição por usuário** | Sim, definido em cada contrato | ❌ | Limite configurável por mercado |
-| **Colateral total** (o custo máximo é travado na compra) | Sim | ✅ Na prática (paga à vista) | — |
-| **Fonte oficial de resolução** e revisão do resultado | Sim | Parcial (texto de regras) | Campo de fonte e status "em revisão" |
-| **Encerramento automático** no horário | Sim | Parcial | Tarefa agendada |
-| **Proibição de manipulação**, cancelamento de negócios errados | Sim | ❌ | Ferramentas no admin |
-| Dinheiro real, depósitos/saques, verificação de identidade (KYC), câmara de compensação regulada pela CFTC | Sim | 🚫 **Não será copiado**: exige autorização legal | Continua com Fichas virtuais |
-
-## 9. Próximos passos sugeridos
-
-- [ ] Comentários em cada mercado
-- [ ] Notificação quando um mercado for resolvido
-- [ ] Encerramento automático no horário (hoje bloqueia novas ordens, mas o status só muda para "encerrado" na exibição)
-- [ ] Livro de ofertas (order book) entre usuários, além do LMSR
-- [ ] Bônus diário de Fichas para usuários ativos
+## 8. Próximos passos sugeridos
 - [ ] Recuperação de senha por e-mail
 - [ ] Domínio próprio (ex.: palpita.com.br)
-- [ ] Limite de tentativas de login (proteção contra força bruta)
+- [ ] Bônus diário de Fichas para usuários ativos
+- [ ] Gráfico com candles e profundidade do livro
+- [ ] Contratos escalares com pagamento parcial (a Kalshi tem alguns; hoje as faixas cobrem a maioria dos casos)
+- [ ] App de celular (PWA)
+- [ ] WebSocket com livro completo para usuários de API de alta frequência
 
 ---
 
-## 10. Histórico de mudanças
+## 9. Histórico de mudanças
 
 | Data | Versão | O que mudou |
 |---|---|---|
-| 15/12/2026 | 1.0 | Criação do projeto: plataforma completa (login, mercados, LMSR, carteira, ranking, admin), testes locais, repositório no GitHub e deploy no Railway |
+| 15/12/2026 | 1.0 | Plataforma inicial: login, mercados Sim/Não, preço automático (LMSR), carteira, ranking, admin. Publicada no Railway. |
+| 15/12/2026 | 1.0.1 | Documento mestre com endereço, deploy, comparação com a Kalshi e situação legal no Brasil |
+| 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 
 ---
 
-## 11. Origem do projeto (contexto)
+## 10. Origem do projeto e decisões
 
 - A ideia surgiu ao ver notícias de agentes de IA "clonando" softwares (ex.: o Excel). Esses clones **recriam o funcionamento** de um programa, sem copiar o código original.
-- Decisões tomadas:
-  - Usar **moeda virtual** para evitar regulação de apostas com dinheiro real
-  - Usar **marca própria**, sem copiar nome/logo/visual da Kalshi
-  - **GitHub** para guardar o código e **Railway** para hospedar o site e o banco
-- Todo o trabalho (código, testes, GitHub e Railway) foi feito pelo Claude, com autorização do dono.
+- **Pedido do dono:** clonar a Kalshi com **todas as regras e toda a lógica de negócio**, não só o visual, e que o Claude decidisse e fizesse tudo sem perguntar.
+- **Decisões tomadas pelo Claude:**
+  1. **Fichas virtuais** em vez de dinheiro, por causa da proibição no Brasil (seção 1)
+  2. **Marca própria** (Palpita), sem copiar nome, logo ou visual da Kalshi
+  3. **Livro de ofertas real** no lugar do preço automático da v1, porque é o coração da Kalshi
+  4. **Robô formador de mercado** para o site não ficar vazio com poucos usuários (a Kalshi usa formadores profissionais)
+  5. **Valores em centavos inteiros** para não haver erro de arredondamento
+  6. **Trava única de negociação no banco** para garantir consistência total
+  7. **Sem etapa de build** no frontend, para facilitar a manutenção
+  8. **GitHub** para o código e **Railway** para o site e o banco
+- Todo o trabalho (código, testes, GitHub, Railway e este documento) foi feito pelo Claude, com autorização do dono.

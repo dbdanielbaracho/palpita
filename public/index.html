@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Palpita — Mercados de previsão</title>
-  <meta name="description" content="Faça previsões sobre esportes, economia, música e mais usando Fichas virtuais.">
+  <meta name="description" content="Negocie previsões sobre esportes, economia, música e mais com Fichas virtuais. Livro de ofertas, ordens limitadas e regras no padrão das bolsas de previsão.">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2310b981'/><text x='16' y='23' font-size='20' font-family='Arial' font-weight='bold' text-anchor='middle' fill='white'>P</text></svg>">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -20,18 +20,20 @@
         <a href="#/" data-nav="home">Mercados</a>
         <a href="#/ranking" data-nav="ranking">Ranking</a>
         <a href="#/carteira" data-nav="carteira" class="auth-only">Carteira</a>
+        <a href="#/como-funciona" data-nav="como-funciona" class="hide-sm">Como funciona</a>
         <a href="#/admin" data-nav="admin" class="admin-only">Admin</a>
       </nav>
       <div class="top-actions">
         <button class="icon-btn" id="themeBtn" title="Alternar tema" aria-label="Alternar tema">◐</button>
+        <a href="#/notificacoes" class="icon-btn bell auth-only" title="Notificações" aria-label="Notificações">🔔<span id="bellCount" hidden></span></a>
         <span class="balance auth-only" id="balance"></span>
         <a href="#/entrar" class="btn btn-primary guest-only">Entrar</a>
-        <button class="btn btn-ghost auth-only" id="logoutBtn">Sair</button>
+        <button class="btn btn-ghost auth-only hide-sm" id="logoutBtn">Sair</button>
       </div>
     </div>
   </header>
   <main class="wrap" id="app"><div class="loading">Carregando…</div></main>
-  <footer class="wrap footer">Palpita usa apenas Fichas virtuais, sem valor monetário. Nada aqui é aposta com dinheiro real.</footer>
+  <footer class="wrap footer">Palpita usa apenas Fichas virtuais, sem valor monetário: não é possível comprá-las nem trocá-las por dinheiro ou prêmios.</footer>
   <div id="toast" class="toast" role="status"></div>
 </body>
 </html>
