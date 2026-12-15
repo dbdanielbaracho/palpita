@@ -44,6 +44,62 @@ function tradable(m) {
 function makerFeeReserve(rate, qty, price) { return rate && qty > 0 ? Math.ceil(rate * qty * price * (100 - price) / 100 - 1e-9) : 0; }
 
 // Pausa geral da bolsa (como o "trading_active" da Kalshi): ninguém coloca nem altera ordens; cancelar continua liberado.
+// ---------- Grupos de ordens (como na Kalshi) ----------
+// Limite de contratos executados em uma janela móvel de 15 segundos. Passou do limite: o grupo dispara,
+// todas as ordens abertas dele são canceladas e novas ordens são recusadas até o grupo ser reiniciado.
+const GROUP_WINDOW_SECONDS = 15;
+async function groupRollingQty(client, groupId) {
+  return (await client.query(`SELECT COALESCE(SUM(qty),0)::int AS n FROM order_group_fills
+    WHERE group_id=$1 AND created_at > now() - interval '${GROUP_WINDOW_SECONDS} seconds'`, [groupId])).rows[0].n;
+}
+async function groupOverLimit(client, groupId) {
+  const g = (await client.query('SELECT contracts_limit, triggered FROM order_groups WHERE id=$1', [groupId])).rows[0];
+  return g && !g.triggered && (await groupRollingQty(client, groupId)) > g.contracts_limit;
+}
+async function triggerOrderGroup(client, groupId) {
+  await client.query('UPDATE order_groups SET triggered=true WHERE id=$1', [groupId]);
+  const open = (await client.query(`SELECT * FROM orders WHERE order_group_id=$1 AND status='open'`, [groupId])).rows;
+  for (const o of open) await cancelOrderRow(client, o, 'order_group');
+  return open.length;
+}
+function checkGroupLimit(n) {
+  n = Number(n);
+  if (!Number.isInteger(n) || n < 1 || n > 1000000) throw new TradeError('Limite do grupo inválido: de 1 a 1.000.000 contratos.');
+  return n;
+}
+async function getGroup(client, groupId, userId) {
+  const g = (await client.query('SELECT * FROM order_groups WHERE id=$1 AND user_id=$2', [groupId, userId])).rows[0];
+  if (!g) throw new TradeError('Grupo de ordens não encontrado.', 404);
+  return g;
+}
+async function orderGroupAction(client, action, userId, groupId, limit) {
+  await lock(client);
+  if (action === 'create') {
+    const n = checkGroupLimit(limit);
+    return (await client.query('INSERT INTO order_groups (user_id, contracts_limit) VALUES ($1,$2) RETURNING *', [userId, n])).rows[0];
+  }
+  await getGroup(client, groupId, userId);
+  if (action === 'trigger') await triggerOrderGroup(client, groupId);
+  else if (action === 'reset') {
+    await client.query('UPDATE order_groups SET triggered=false WHERE id=$1', [groupId]);
+    await client.query('DELETE FROM order_group_fills WHERE group_id=$1', [groupId]);
+  } else if (action === 'limit') {
+    await client.query('UPDATE order_groups SET contracts_limit=$2 WHERE id=$1', [groupId, checkGroupLimit(limit)]);
+    if (await groupOverLimit(client, groupId)) await triggerOrderGroup(client, groupId); // limite abaixo do volume atual dispara (Kalshi)
+  } else if (action === 'delete') {
+    await triggerOrderGroup(client, groupId);
+    await client.query('DELETE FROM order_groups WHERE id=$1', [groupId]);
+    return { deleted: true };
+  }
+  return orderGroupView(client, groupId);
+}
+async function orderGroupView(client, groupId) {
+  const g = (await client.query('SELECT * FROM order_groups WHERE id=$1', [groupId])).rows[0];
+  const orders = (await client.query(`SELECT id FROM orders WHERE order_group_id=$1 AND status='open' ORDER BY id`, [groupId])).rows.map(r => r.id);
+  return { id: g.id, contracts_limit: g.contracts_limit, triggered: g.triggered,
+    rolling_contracts: await groupRollingQty(client, groupId), orders, created_at: g.created_at };
+}
+
 async function exchangeStatus(db) {
   const rows = (await db.query(`SELECT key, value FROM meta WHERE key IN ('trading_paused','trading_resume_at')`)).rows;
   const kv = Object.fromEntries(rows.map(r => [r.key, r.value]));
@@ -202,6 +258,12 @@ async function placeOrder(client, p) {
   const m = await getMarket(client, p.marketId);
   const why = tradable(m); if (why) throw new TradeError(why);
   const user = (await client.query('SELECT id, balance, is_bot FROM users WHERE id=$1', [p.userId])).rows[0];
+  const groupId = p.orderGroupId != null && p.orderGroupId !== '' ? Number(p.orderGroupId) : null;
+  if (groupId !== null) {
+    const g = (await client.query('SELECT * FROM order_groups WHERE id=$1 AND user_id=$2', [groupId, p.userId])).rows[0];
+    if (!g) throw new TradeError('Grupo de ordens não encontrado.', 404);
+    if (g.triggered) throw new TradeError('Este grupo de ordens foi disparado (atingiu o limite). Reinicie o grupo para colocar novas ordens.');
+  }
   if (clientOrderId) {
     const dup = await client.query('SELECT 1 FROM orders WHERE user_id=$1 AND client_order_id=$2', [p.userId, clientOrderId]);
     if (dup.rowCount) throw new TradeError('Já existe uma ordem com este client_order_id.', 409);
@@ -264,13 +326,13 @@ async function placeOrder(client, p) {
 
   const ins = await client.query(
     `INSERT INTO orders (user_id, market_id, side, price, qty, remaining, covered_remaining, reserved, type, tif, expires_at,
-       post_only, reduce_only, max_cost, client_order_id, stp, cancel_on_pause)
-     VALUES ($1,$2,$3,$4,$5,$5,$6,0,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
-    [p.userId, m.id, side, price, wanted, covered, type, tif, expiresAt, postOnly, reduceOnly, maxCost, clientOrderId, stp, cancelOnPause]);
+       post_only, reduce_only, max_cost, client_order_id, stp, cancel_on_pause, order_group_id)
+     VALUES ($1,$2,$3,$4,$5,$5,$6,0,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
+    [p.userId, m.id, side, price, wanted, covered, type, tif, expiresAt, postOnly, reduceOnly, maxCost, clientOrderId, stp, cancelOnPause, groupId]);
   const order = ins.rows[0];
 
   let filled = 0, spent = 0, fees = 0, lastYes = null, stoppedForFunds = false, selfStop = false;
-  const makerFills = new Map();
+  const makerFills = new Map(), groupsHit = new Set();
 
   for (const mk of book) {
     if (order.remaining <= 0) break;
@@ -307,6 +369,9 @@ async function placeOrder(client, p) {
       await client.query(
         `INSERT INTO trades (market_id, taker_user, maker_user, taker_order, maker_order, taker_side, yes_price, qty, taker_fee, maker_fee)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [m.id, p.userId, mk.user_id, order.id, mk.id, side, yesPrice, q, tf.fee, mf.fee]);
+      for (const g of [order.order_group_id, mk.order_group_id]) if (g) {
+        await client.query('INSERT INTO order_group_fills (group_id, qty) VALUES ($1,$2)', [g, q]); groupsHit.add(g);
+      }
       filled += q; spent += q * tPrice; fees += tf.fee; lastYes = yesPrice;
       const agg = makerFills.get(mk.id) || { user: mk.user_id, side: mk.side, qty: 0, price: mk.price };
       agg.qty += q; makerFills.set(mk.id, agg);
@@ -333,6 +398,10 @@ async function placeOrder(client, p) {
   if (order.status === 'cancelled' && order.reserved > 0) { await moveBalance(client, order.user_id, order.reserved); order.reserved = 0; }
   await saveOrder(client, order);
 
+  for (const g of groupsHit) if (await groupOverLimit(client, g)) {
+    await triggerOrderGroup(client, g);
+    if (g === order.order_group_id) Object.assign(order, (await client.query('SELECT * FROM orders WHERE id=$1', [order.id])).rows[0]);
+  }
   if (filled > 0) {
     await client.query('UPDATE markets SET last_price=$1, volume=volume+$2 WHERE id=$3', [lastYes, filled, m.id]);
     await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [m.id, lastYes]);
@@ -392,7 +461,7 @@ async function amendOrder(client, orderId, userId, { price, qty }) {
   }
   await cancelOrderRow(client, o, 'amended');
   const r = await placeOrder(client, { userId, marketId: o.market_id, side: o.side, price: newPrice, qty: newQty, type: 'limit', tif: 'gtc',
-    expiresAt: o.expires_at, postOnly: o.post_only, stp: o.stp, cancelOnPause: o.cancel_on_pause });
+    expiresAt: o.expires_at, postOnly: o.post_only, stp: o.stp, cancelOnPause: o.cancel_on_pause, orderGroupId: o.order_group_id });
   return { ...r, kept: false, replaced: o.id };
 }
 
@@ -542,4 +611,4 @@ async function quote(db, { userId, marketId, side, price, qty, type }) {
     total: cost + fees + restingCollateral, payoutIfWin: (filled + resting) * 100 };
 }
 
-module.exports = { exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };
+module.exports = { orderGroupAction, orderGroupView, exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };

@@ -468,3 +468,27 @@ test('ordens em lote: cada ordem tem seu resultado e uma falha não desfaz as ou
   assert.equal(c._data.orders[0].ok, true); assert.equal(c._data.orders[1].ok, true); assert.ok(c._data.orders[2].error);
   assert.equal((await B('/orders/batched', 'POST', { orders: Array(21).fill({}) })).status, 400);
 });
+
+test('grupos de ordens: passou do limite em 15 s, cancela as ordens do grupo e recusa novas até reiniciar', async () => {
+  const m = await freshMarket('Grupo de ordens v33?');
+  const g = (await B('/order_groups', 'POST', { contracts_limit: 5 }))._data;
+  assert.equal(g.contracts_limit, 5); assert.equal(g.triggered, false);
+  const o1 = await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 40, qty: 3, order_group_id: g.id });
+  const o2 = await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 30, qty: 10, order_group_id: g.id });
+  assert.ok(o1.orderId && o2.orderId);
+  assert.equal((await C('/orders', 'POST', { marketId: m, side: 'NO', action: 'BUY', type: 'limit', price: 70, qty: 6 })).filled, 6);
+  const v = (await B(`/order_groups/${g.id}`))._data;
+  assert.equal(v.triggered, true); assert.equal(v.rolling_contracts, 6); assert.deepEqual(v.orders, []);
+  const canc = (await B('/orders?status=cancelled'))._data.find(o => o.id === o2.orderId);
+  assert.equal(canc.cancel_reason, 'order_group');
+  const r = await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 20, qty: 1, order_group_id: g.id });
+  assert.equal(r.status, 400); assert.match(r.error, /disparado/);
+  await B(`/order_groups/${g.id}/reset`, 'PUT');
+  const o3 = await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 20, qty: 1, order_group_id: g.id });
+  assert.ok(o3.orderId);
+  assert.equal((await B(`/order_groups/${g.id}/trigger`, 'PUT'))._data.triggered, true); // disparo manual cancela tudo
+  assert.equal((await B('/orders?status=cancelled'))._data.find(o => o.id === o3.orderId).cancel_reason, 'order_group');
+  assert.equal((await C(`/order_groups/${g.id}`)).status, 404); // grupo de outra pessoa
+  assert.equal((await B('/order_groups', 'POST', { contracts_limit: 0 })).status, 400);
+  assert.equal((await B(`/order_groups/${g.id}`, 'DELETE')).deleted, true);
+});

@@ -415,11 +415,34 @@ app.delete('/api/orders/batched', auth, wrap(async (req, res) => {
   res.json({ orders: out });
 }));
 
+// Grupos de ordens (como na Kalshi): limite de contratos executados em 15 segundos para um conjunto de ordens.
+app.post('/api/order_groups', auth, wrap(async (req, res) =>
+  res.status(201).json(await tx(c => engine.orderGroupAction(c, 'create', req.user.id, null, req.body.contracts_limit)))));
+app.get('/api/order_groups', auth, wrap(async (req, res) => {
+  const ids = (await pool.query('SELECT id FROM order_groups WHERE user_id=$1 ORDER BY id DESC LIMIT 100', [req.user.id])).rows;
+  res.json({ order_groups: await Promise.all(ids.map(r => engine.orderGroupView(pool, r.id))) });
+}));
+app.get('/api/order_groups/:id', auth, wrap(async (req, res) => {
+  const g = (await pool.query('SELECT id FROM order_groups WHERE id=$1 AND user_id=$2', [int(req.params.id), req.user.id])).rows[0];
+  if (!g) throw new HttpError(404, 'Grupo de ordens não encontrado.');
+  res.json(await engine.orderGroupView(pool, g.id));
+}));
+for (const action of ['trigger', 'reset', 'limit']) {
+  app.put(`/api/order_groups/:id/${action}`, auth, wrap(async (req, res) => {
+    const r = await tx(c => engine.orderGroupAction(c, action, req.user.id, int(req.params.id), req.body.contracts_limit));
+    broadcast({ type: 'events' }); res.json(r);
+  }));
+}
+app.delete('/api/order_groups/:id', auth, wrap(async (req, res) => {
+  const r = await tx(c => engine.orderGroupAction(c, 'delete', req.user.id, int(req.params.id)));
+  broadcast({ type: 'events' }); res.json(r);
+}));
+
 app.get('/api/orders', auth, wrap(async (req, res) => {
   const status = ['open', 'filled', 'cancelled'].includes(req.query.status) ? req.query.status : 'open';
   const { rows } = await pool.query(
     `SELECT o.id, o.market_id, o.side, o.price, o.qty, o.remaining, o.type, o.tif, o.expires_at, o.post_only, o.reduce_only, o.client_order_id,
-       o.stp, o.cancel_reason, o.fee_charged, o.status, o.created_at, m.title, e.title AS event_title
+       o.stp, o.cancel_reason, o.order_group_id, o.fee_charged, o.status, o.created_at, m.title, e.title AS event_title
      FROM orders o JOIN markets m ON m.id=o.market_id JOIN events e ON e.id=m.event_id
      WHERE o.user_id=$1 AND o.status=$2 ORDER BY o.id DESC LIMIT 200`, [req.user.id, status]);
   res.json(rows);
@@ -847,7 +870,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v3.2 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v3.3 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

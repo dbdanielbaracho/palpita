@@ -10,7 +10,7 @@ if (!connectionString) { console.error('DATABASE_URL não definida.'); process.e
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -269,6 +269,23 @@ const SCHEMA_V5 = `
 ALTER TABLE markets ADD COLUMN IF NOT EXISTS bot_fair INT;                             -- preço justo usado pelo formador
 `;
 
+const SCHEMA_V6 = `
+CREATE TABLE IF NOT EXISTS order_groups (                 -- grupos de ordens (como na Kalshi)
+  id SERIAL PRIMARY KEY,
+  user_id INT NOT NULL REFERENCES users(id),
+  contracts_limit INT NOT NULL,                           -- máximo de contratos executados em 15 segundos
+  triggered BOOLEAN NOT NULL DEFAULT false,               -- disparado: ordens canceladas e novas recusadas até reiniciar
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS order_group_fills (
+  group_id INT NOT NULL REFERENCES order_groups(id) ON DELETE CASCADE,
+  qty INT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS order_group_fills_idx ON order_group_fills (group_id, created_at);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_group_id INT REFERENCES order_groups(id) ON DELETE SET NULL;
+`;
+
 async function createEvent(e) {
   const ev = await pool.query(
     'INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
@@ -309,6 +326,7 @@ async function init() {
   await pool.query(SCHEMA_V3);
   await pool.query(SCHEMA_V4);
   await pool.query(SCHEMA_V5);
+  await pool.query(SCHEMA_V6);
   if (current >= 2 && current < 3) {
     console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
     await createEvent(SCALAR_EXAMPLE);
