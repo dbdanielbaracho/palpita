@@ -1,5 +1,5 @@
 // Testes de cadastro com confirmação por código e de "entrar com Google".
-// Rodar com um servidor em AUTH_BASE iniciado com NODE_ENV=test, RESEND_API_KEY e MAIL_FROM falsos (envio simulado).
+// Rodar com um servidor em AUTH_BASE iniciado com NODE_ENV=test, RESEND_API_KEY e MAIL_FROM falsos (envio simulado). Com PUBLIC_SITE=true (site aberto), já que o teste cria contas livres.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const BASE = (process.env.AUTH_BASE || 'http://localhost:3998') + '/api';

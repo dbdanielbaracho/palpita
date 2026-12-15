@@ -1,6 +1,6 @@
 // Testes da v4.0: taxas por série (fee_type + multiplicador, como a Kalshi), ajuste por evento,
 // mudanças de taxa imediatas e agendadas, garantia de maker e parâmetros editáveis.
-// Rodar com um servidor próprio, banco novo, BOT_ENABLED=false, ADMIN_EMAIL=adm@fees.com e SCHEDULER_MS=1000:
+// Rodar com um servidor próprio, banco novo, BOT_ENABLED=false, ADMIN_EMAIL=adm@fees.com e SCHEDULER_MS=1000 e PUBLIC_SITE=true:
 //   FEES_BASE=http://localhost:3996 node --test test/fees.test.js
 const test = require('node:test');
 const assert = require('node:assert/strict');

@@ -12,6 +12,10 @@ const settings = require('./settings');
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-troque-em-producao';
 const ADMIN_EMAILS = (process.env.ADMIN_EMAIL || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
+// Site fechado (padrão): tudo pede login e só se cadastra quem está na lista de convidados.
+// Para abrir ao público, defina PUBLIC_SITE=true no Railway.
+const PUBLIC_SITE = process.env.PUBLIC_SITE === 'true';
+const ENV_ALLOWED = (process.env.ALLOWED_EMAILS || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
 const IS_PROD = process.env.NODE_ENV === 'production';
 const BOT_ENABLED = process.env.BOT_ENABLED !== 'false';
 // Parâmetros editáveis no painel (v4.0): bônus, Fichas iniciais, rendimento, combos e prazos ficam em settings.js
@@ -29,8 +33,10 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  if (!PUBLIC_SITE) res.setHeader('X-Robots-Tag', 'noindex, nofollow');
   next();
 });
+app.get('/robots.txt', (req, res) => res.type('text/plain').send(PUBLIC_SITE ? 'User-agent: *\nAllow: /\n' : 'User-agent: *\nDisallow: /\n'));
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/vendor/chart.js', (req, res) => res.sendFile(path.join(__dirname, 'node_modules', 'chart.js', 'dist', 'chart.umd.min.js')));
 
@@ -44,6 +50,25 @@ async function tx(fn) {
   try { await client.query('BEGIN'); const r = await fn(client); await client.query('COMMIT'); return r; }
   catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; }
   finally { client.release(); }
+}
+
+// Site fechado: só estas rotas funcionam sem login.
+const OPEN_ROUTES = new Set(['/register', '/login', '/login/code', '/login/code/resend', '/logout', '/me', '/config',
+  '/password/forgot', '/password/reset', '/auth/providers', '/auth/google', '/auth/google/callback']);
+app.use('/api', wrap(async (req, res, next) => {
+  if (PUBLIC_SITE || OPEN_ROUTES.has(req.path)) return next();
+  if (!(await currentUser(req))) throw new HttpError(401, 'Faça login para continuar.');
+  next();
+}));
+async function signupAllowlist() {
+  const r = (await pool.query("SELECT value FROM meta WHERE key='signup_allowlist'")).rows[0];
+  let list = [];
+  try { list = r ? JSON.parse(r.value) : []; } catch { list = []; }
+  return [...new Set([...list, ...ENV_ALLOWED])];
+}
+async function canSignUp(email) {
+  if (PUBLIC_SITE || ADMIN_EMAILS.includes(email)) return true;
+  return (await signupAllowlist()).includes(email);
 }
 
 // ---------- tempo real (Server-Sent Events) ----------
@@ -110,6 +135,7 @@ app.post('/api/register', wrap(async (req, res) => {
   if (name.length < 2) throw new HttpError(400, 'Informe seu nome.');
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.endsWith('.local')) throw new HttpError(400, 'E-mail inválido.');
   if (password.length < 6) throw new HttpError(400, 'A senha precisa ter pelo menos 6 caracteres.');
+  if (!(await canSignUp(email))) throw new HttpError(403, 'O Palpita está fechado para convidados. Peça um convite à administração.');
   const hash = await bcrypt.hash(password, 10);
   try {
     // Sem e-mail configurado não há como mandar o código: a conta já nasce confirmada.
@@ -252,6 +278,7 @@ app.get('/api/auth/google/callback', wrap(async (req, res) => {
   if (!okIss || claims.aud !== GOOGLE_ID || !claims.sub || Number(claims.exp) * 1000 < Date.now()) return fail('google_falhou');
   if (!claims.email || !(claims.email_verified === true || claims.email_verified === 'true')) return fail('google_email');
   const u = await oauthUser('google_sub', claims.sub, claims.email, claims.name, claims.picture);
+  if (!u) return fail('google_convite');
   setSession(res, u);
   const back = typeof req.cookies.g_back === 'string' && req.cookies.g_back.startsWith('#/') ? req.cookies.g_back : '#/';
   res.clearCookie('g_state'); res.clearCookie('g_back');
@@ -271,6 +298,7 @@ async function oauthUser(col, sub, emailRaw, nameRaw, picture) {
       u = (await pool.query(`UPDATE users SET ${col}=$2, email_verified=TRUE, avatar_url=COALESCE(avatar_url,$3) WHERE id=$1 RETURNING *`,
         [u.id, sub, picture || null])).rows[0];
     } else {
+      if (!(await canSignUp(email))) return null; // site fechado: Google não cria conta de quem não foi convidado
       u = (await pool.query(
         `INSERT INTO users (name, email, password_hash, balance, start_balance, is_admin, email_verified, ${col}, avatar_url)
          VALUES ($1,$2,$3,$4,$4,$5,TRUE,$6,$7) RETURNING *`,
@@ -286,12 +314,12 @@ async function oauthUser(col, sub, emailRaw, nameRaw, picture) {
 app.get('/api/me', wrap(async (req, res) => {
   const u = await currentUser(req);
   const exchange = await engine.exchangeStatus(pool);
-  if (!u) return res.json({ user: null, exchange });
+  if (!u) return res.json({ user: null, exchange, private: !PUBLIC_SITE });
   const n = await pool.query('SELECT COUNT(*)::int AS n FROM notifications WHERE user_id=$1 AND read=FALSE', [u.id]);
   const r = await pool.query(`SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND status='open'`, [u.id]);
   const bonus = (await pool.query(`SELECT (last_bonus_on IS NULL OR last_bonus_on < (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) AS ok FROM users WHERE id=$1`, [u.id])).rows[0].ok;
   res.json({ user: { id: u.id, name: u.name, email: u.email, balance: u.balance, reserved: r.rows[0].r, is_admin: u.is_admin, unread: n.rows[0].n, bonus_available: bonus,
-    email_verified: u.email_verified, google: !!u.google_sub, avatar_url: u.avatar_url, has_password: !NO_PASSWORD(u.password_hash) }, exchange });
+    email_verified: u.email_verified, google: !!u.google_sub, avatar_url: u.avatar_url, has_password: !NO_PASSWORD(u.password_hash) }, exchange, private: !PUBLIC_SITE });
 }));
 
 // ---------- bônus diário ----------
@@ -1357,6 +1385,18 @@ app.post('/api/admin/interest/run', auth, adminOnly, wrap(async (req, res) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new HttpError(400, 'Informe o dia no formato AAAA-MM-DD.');
   res.json(await runInterestDay(day));
 }));
+app.get('/api/admin/allowlist', auth, adminOnly, wrap(async (req, res) => {
+  res.json({ public_site: PUBLIC_SITE, emails: await signupAllowlist(), from_env: ENV_ALLOWED });
+}));
+app.put('/api/admin/allowlist', auth, adminOnly, wrap(async (req, res) => {
+  const raw = Array.isArray(req.body.emails) ? req.body.emails : String(req.body.emails || '').split(/[\s,;]+/);
+  const emails = [...new Set(raw.map(e => String(e).trim().toLowerCase()).filter(Boolean))];
+  const bad = emails.find(e => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+  if (bad) throw new HttpError(400, `E-mail inválido: ${bad}`);
+  if (emails.length > 1000) throw new HttpError(400, 'No máximo 1.000 convidados.');
+  await pool.query(`INSERT INTO meta (key, value) VALUES ('signup_allowlist', $1) ON CONFLICT (key) DO UPDATE SET value=$1`, [JSON.stringify(emails)]);
+  res.json({ ok: true, emails: await signupAllowlist() });
+}));
 app.get('/api/admin/stats', auth, adminOnly, wrap(async (req, res) => {
   const q = async s => (await pool.query(s)).rows[0];
   res.json({
@@ -1431,7 +1471,7 @@ async function scheduler() {
 
 init().then(async () => {
   await settings.load(pool);
-  app.listen(PORT, () => console.log(`Palpita v4.0 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v4.1 rodando na porta ${PORT}`));
   setInterval(scheduler, Number(process.env.SCHEDULER_MS) || 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

@@ -25,6 +25,9 @@ const M = 5; // IPCA (mercado Sim/Não)
 test('cadastro e saldo inicial', async () => {
   const s = Date.now();
   assert.equal((await A('/register', 'POST', { name: 'Admin', email: 'admin@teste.com', password: '123456' })).ok, true);
+  // site fechado: só se cadastra quem a administração convidou
+  assert.equal((await B('/register', 'POST', { name: 'Bruno', email: `b${s}@t.com`, password: '123456' })).status, 403);
+  assert.equal((await A('/admin/allowlist', 'PUT', { emails: `b${s}@t.com, c${s}@t.com` })).emails.length, 2);
   assert.equal((await B('/register', 'POST', { name: 'Bruno', email: `b${s}@t.com`, password: '123456' })).ok, true);
   assert.equal((await C('/register', 'POST', { name: 'Carla', email: `c${s}@t.com`, password: '123456' })).ok, true);
   assert.equal(await bal(B), 100000);
@@ -655,4 +658,22 @@ test('RFQ: quem pede pode ficar com o Não; pedido cancelado não aceita cotaç�
   const q2 = await B(`/rfqs/${r2.id}/quotes`, 'POST', { no_bid: 50 });
   assert.equal((await C(`/rfqs/${r2.id}`, 'DELETE')).ok, true);
   assert.equal((await C(`/rfqs/${r2.id}/accept`, 'POST', { quoteId: q2.id })).status, 400);
+});
+
+test('site fechado: sem login a API e o tempo real não respondem; o site fica fora das buscas', async () => {
+  const D = client();
+  assert.equal((await D('/events')).status, 401);
+  assert.equal((await D('/markets/5')).status, 401);
+  assert.equal((await D('/leaderboard')).status, 401);
+  assert.equal((await fetch(BASE + '/stream')).status, 401);
+  assert.equal((await fetch(BASE + '/auth/providers')).status, 200); // a tela de entrar continua funcionando
+  assert.equal((await fetch(BASE + '/config')).status, 200);
+  const me = await D('/me');
+  assert.equal(me.user, null); assert.equal(me.private, true);
+  assert.equal((await D('/register', 'POST', { name: 'Fora', email: `fora${Date.now()}@t.com`, password: '123456' })).status, 403);
+  assert.equal((await B('/admin/allowlist')).status, 403);
+  const home = await fetch(BASE.replace(/\/api$/, '') + '/');
+  assert.match(home.headers.get('x-robots-tag') || '', /noindex/);
+  assert.match(await (await fetch(BASE.replace(/\/api$/, '') + '/robots.txt')).text(), /Disallow: \//);
+  assert.ok((await B('/events'))._data.length > 0); // quem entrou continua usando
 });

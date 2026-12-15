@@ -60,9 +60,10 @@ function applyTheme(t) { document.documentElement.dataset.theme = t; try { local
 $('#themeBtn').onclick = () => { applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); current?.refresh?.(); };
 
 // ---------- sessão ----------
-let exchange = { trading_active: true };
+let exchange = { trading_active: true }, privateSite = true;
 async function refreshMe() {
-  const r = await api('/me'); me = r.user; exchange = r.exchange || exchange;
+  const r = await api('/me'); me = r.user; exchange = r.exchange || exchange; privateSite = r.private !== false;
+  if (me) connectStream();
   let ban = $('#exchangeBanner');
   if (!ban) { ban = document.createElement('div'); ban.id = 'exchangeBanner'; ban.className = 'xbanner'; document.body.prepend(ban); }
   ban.hidden = exchange.trading_active !== false;
@@ -82,7 +83,8 @@ let providers = null;
 async function getProviders() { if (!providers) { try { providers = await api('/auth/providers'); } catch { providers = {}; } } return providers; }
 const GOOGLE_ERR = { google_off: 'O login com Google ainda não está ativo.', google_cancelado: 'Login com Google cancelado.',
   google_estado: 'A sessão de login expirou. Tente de novo.', google_falhou: 'Não foi possível entrar com o Google. Tente de novo.',
-  google_email: 'Sua conta Google não tem e-mail confirmado.' };
+  google_email: 'Sua conta Google não tem e-mail confirmado.',
+  google_convite: 'O Palpita está fechado para convidados. Peça um convite à administração.' };
 const GOOGLE_SVG = '<svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>';
 $('#bonusBtn').onclick = async () => {
   try { const r = await api('/bonus', { method: 'POST' }); toast(`Bônus diário: +${F(r.amount)} Fichas!`); await refreshMe(); current?.refresh?.(); }
@@ -91,7 +93,10 @@ $('#bonusBtn').onclick = async () => {
 $('#logoutBtn').onclick = async () => { await api('/logout', { method: 'POST' }); await refreshMe(); location.hash = '#/'; };
 
 // ---------- tempo real ----------
+let streamOn = false;
 function connectStream() {
+  if (streamOn || (privateSite && !me)) return;
+  streamOn = true;
   try {
     const es = new EventSource('/api/stream');
     let t;
@@ -639,6 +644,7 @@ async function pageAuth(params) {
       try { const r = await api(reg ? '/register' : '/login', { method: 'POST', body });
         if (r.mfa) { pageLoginCode(r.email); return; }
         await refreshMe();
+        if (!categories.length) categories = await api('/categories').catch(() => []);
         if (r.verify) { toast('Conta criada! Enviamos um código para o seu e-mail.'); location.hash = '#/verificar'; return; }
         toast(reg ? `Conta criada! Você ganhou ${F(cfg.start_balance)} Fichas.` : 'Bem-vindo!'); location.hash = returnTo || '#/'; }
       catch (err) { $('#authErr').textContent = err.message; }
@@ -831,6 +837,11 @@ async function pageAdmin() {
         <div class="form-grid"><div><label for="xres">Volta prevista (opcional)</label><input id="xres" type="datetime-local"></div></div>
         <button class="btn" id="xToggle">${exchange.trading_active === false ? 'Retomar negociação' : 'Pausar toda a negociação'}</button>
       </div>
+      <div class="card"><h2>Convidados</h2>
+        <p class="muted">O site está fechado: tudo pede login e só os e-mails desta lista (e o do administrador) conseguem criar conta. Quem já tem conta continua entrando. Um e-mail por linha.</p>
+        <textarea id="allowList" rows="4" style="width:100%"></textarea>
+        <button class="btn" id="allowSave">Salvar convidados</button>
+      </div>
       <div class="card"><h2>Novo evento</h2>
         <form id="newEv">
           <label for="kind">Tipo</label><select id="kind"><option value="binary">Sim/Não ou vários resultados/faixas</option><option value="scalar">Escalar (paga proporcional ao valor final)</option></select>
@@ -910,6 +921,11 @@ async function pageAdmin() {
       outs.appendChild(row);
     };
     addOut(); $('#addOut').onclick = () => addOut();
+    api('/admin/allowlist').then(r => { if ($('#allowList')) $('#allowList').value = r.emails.join('\n'); }).catch(() => {});
+    $('#allowSave').onclick = async () => {
+      try { const r = await api('/admin/allowlist', { method: 'PUT', body: { emails: $('#allowList').value } }); $('#allowList').value = r.emails.join('\n'); toast(`${r.emails.length} convidado(s) salvos.`); }
+      catch (err) { toast(err.message); }
+    };
     $('#xToggle').onclick = async () => {
       const paused = exchange.trading_active !== false;
       if (paused && !confirm('Pausar toda a negociação da plataforma?')) return;
@@ -1173,6 +1189,7 @@ async function route() {
     (a.dataset.nav === 'home' && (path === '/' || path.startsWith('/mercado') || path.startsWith('/evento'))) || path === '/' + a.dataset.nav));
   try {
     let m;
+    if (privateSite && !me && !/^\/(entrar|esqueci|redefinir)/.test(path)) { pageAuth(); return; }
     if (path === '/') await pageHome(params);
     else if ((m = path.match(/^\/evento\/(\d+)$/))) await pageEvent(+m[1]);
     else if ((m = path.match(/^\/mercado\/(\d+)$/))) await pageMarket(+m[1], params);
@@ -1196,7 +1213,7 @@ async function route() {
 
 window.addEventListener('hashchange', route);
 (async () => {
-  try { [categories, cfg] = await Promise.all([api('/categories'), api('/config')]); await refreshMe(); } catch {}
+  try { cfg = await api('/config'); await refreshMe(); if (me || !privateSite) categories = await api('/categories'); } catch {}
   route(); connectStream(); renderSlipBar();
 })();
 

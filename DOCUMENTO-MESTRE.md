@@ -11,12 +11,13 @@
 |---|---|
 | **Nome** | Palpita (nome provisório) |
 | **O que é** | Plataforma de mercados de previsão que reproduz a **lógica de negócio da Kalshi** (livro de ofertas, ordens, taxas, eventos, liquidação), com marca e visual próprios |
-| **Versão atual** | **4.0** — taxas por série com multiplicador, ajuste por evento e mudanças agendadas (como a Kalshi), parâmetros editáveis no painel, login com Google e código por e-mail; antes disso (3.7): regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
+| **Versão atual** | **4.1** — site fechado para convidados (só quem foi convidado cria conta, tudo pede login, fora das buscas); antes disso (4.0): taxas por série com multiplicador, ajuste por evento e mudanças agendadas (como a Kalshi), parâmetros editáveis no painel, login com Google e código por e-mail; antes disso (3.7): regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
 | **Moeda** | Somente **Fichas virtuais**: não podem ser compradas nem trocadas por dinheiro ou prêmios |
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (**público** hoje; tornar privado é decisão do dono, nas configurações do repositório no GitHub) |
 | **Hospedagem** | Railway (projeto `palpita`), com deploy automático a cada push na branch `main` |
 | **Site no ar** | **https://palpita.predibeacon.com** (domínio próprio). Endereço antigo, que continua funcionando: https://palpita-production.up.railway.app |
+| **Acesso** | **Fechado (desde a v4.1):** tudo pede login, só convidados criam conta e o site fica fora das buscas. Decisão do dono em 15/12/2026: "Não é para liberar para o público"; entram os e-mails já cadastrados |
 | **Início** | 15/12/2026 |
 
 ### Aviso legal / regulatório
@@ -232,6 +233,7 @@ Valores que antes estavam fixos no código agora ficam na tabela `settings` e mu
 ## 3. Funcionalidades da plataforma
 
 1. **Cadastro e login** (e-mail e senha). Cada novo usuário ganha **1.000 Fichas** e uma notificação de boas-vindas.
+   - **Site fechado (v4.1):** sem login, só a tela de entrar aparece; a API responde 401 para tudo, menos cadastro, login (senha, código e Google), sair, `/api/me`, `/api/config` e recuperação de senha. O "Continuar com Google" só cria conta para convidados; quem já tem conta entra normalmente. Só se cadastra quem está na lista de convidados (Admin → Convidados, ou a variável `ALLOWED_EMAILS`) e o e-mail do administrador. Quem já tinha conta continua entrando. O site manda `noindex` e o `robots.txt` bloqueia buscadores. Para abrir ao público, `PUBLIC_SITE=true` no Railway.
 2. **Página inicial** com eventos por categoria (Esportes, Política, Economia, Entretenimento, Música, Clima): chance, preço de compra de Sim/Não e volume.
 3. **Página do evento** (vários resultados): lista de resultados com chance e botões Sim/Não.
 4. **Página do mercado:**
@@ -297,7 +299,7 @@ palpita/
 | `markets.settlement_floor` | piso de liquidação (v8) |
 | `disputes` | contestações de resultado (v7); `markets` ganhou `determined_at` e `settle_after` |
 | `order_groups`, `order_group_fills` | grupos de ordens e as execuções dos últimos 15 segundos (v6) |
-| `meta` | versão do esquema (atual: 9); também guarda a pausa geral (`trading_paused`, `trading_resume_at`) |
+| `meta` | versão do esquema (atual: 9); também guarda a pausa geral (`trading_paused`, `trading_resume_at`) e a lista de convidados (`signup_allowlist`) |
 | `users` | nome, e-mail, hash da senha, saldo (centavos), admin, robô |
 | `api_keys` | hash da chave, prefixo, último uso |
 | `events` | título, descrição, categoria, exclusivo |
@@ -366,6 +368,7 @@ palpita/
 | DELETE | `/api/order_groups/:id` | apagar o grupo e cancelar as ordens dele |
 | GET | `/api/exchange/status` | `exchange_active`, `trading_active`, `exchange_estimated_resume_time` (como a Kalshi) |
 | POST | `/api/admin/exchange/pause` | (admin) pausa geral `{paused, resume_at}` |
+| GET/PUT | `/api/admin/allowlist` | (admin) lista de convidados que podem criar conta `{emails}` (lista ou texto, um por linha) |
 | POST | `/api/admin/interest/run` | (admin) processar o rendimento de um dia `{day: AAAA-MM-DD}` (seguro repetir) |
 
 ### Segurança
@@ -375,6 +378,7 @@ palpita/
 - SQL sempre parametrizado; todo texto exibido é escapado (XSS)
 - Operações de negociação serializadas com trava do banco (`pg_advisory_xact_lock`) e transações: sem saldo duplicado nem negativo
 - Cabeçalhos `X-Content-Type-Options`, `X-Frame-Options` e `Referrer-Policy`
+- Site fechado por padrão (v4.1): login exigido em toda a API e no tempo real, cadastro só para convidados, `X-Robots-Tag: noindex` e `robots.txt` com `Disallow: /`
 
 ---
 
@@ -385,6 +389,8 @@ palpita/
 | `DATABASE_URL` | `${{Postgres.DATABASE_URL}}` |
 | `JWT_SECRET` | chave secreta das sessões (aleatória, já configurada) |
 | `ADMIN_EMAIL` | e-mail(s) administradores, separados por vírgula |
+| `PUBLIC_SITE` | `true` abre o site ao público; sem ela, o site fica fechado (padrão desde a v4.1) |
+| `ALLOWED_EMAILS` | convidados extras que podem criar conta, separados por vírgula (opcional; a lista principal fica em Admin → Convidados) |
 | `NODE_ENV` | `production` |
 | `BOT_ENABLED` | opcional; `false` desliga o robô formador de mercado |
 | `RESEND_API_KEY` | opcional; chave do Resend para enviar o e-mail de redefinição de senha |
@@ -421,6 +427,9 @@ palpita/
 ---
 
 ## 7. Testes realizados
+
+### v4.1 (15/12/2026): site fechado, 53 + 6 + 12 testes automáticos (motor, login e taxas), todos passando
+Novos: cadastro de quem não foi convidado recusado; admin salva convidados; sem login, eventos, mercado, ranking e tempo real respondem 401; `/api/me` informa que o site é fechado; só admin vê a lista; página com `noindex` e `robots.txt` bloqueando; quem entrou continua usando tudo; Google não cria conta de quem não foi convidado.
 
 ### v3.7 (15/12/2026): 52 testes automáticos, todos passando
 Novos: pedido de cotação com vários formadores (cotação automática na hora, pedido repetido recusado com 409, lados zerados e soma acima de 100¢ recusados, não cota o próprio pedido, cotação substituída, formador só vê a própria, melhor cotação primeiro, aceite cobra quem pediu e o formador, pedido executado não aceita de novo, combo com outra pessoa não é vendido ao robô, formador com o Não recebe quando uma perna erra) e quem pede ficando com o Não (lado não cotado recusado, pagamento a quem ficou com o Sim, pedido cancelado não aceita cotação).
@@ -531,6 +540,7 @@ Concluído nas v3.2 a v3.7: ~~pausa geral~~, ~~ordens em lote~~, ~~grupos de ord
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 | 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
+| 15/12/2026 | **4.1** | **Site fechado, a pedido do dono:** tudo pede login (API e tempo real), só convidados criam conta (Admin → Convidados; vale também para o "Continuar com Google"), contas existentes continuam entrando, fora das buscas (`noindex` e `robots.txt`). `PUBLIC_SITE=true` reabre. 53 testes. |
 | 15/12/2026 | **4.0** | **Taxas parametrizadas como na Kalshi e parâmetros no painel:** séries com tipo de taxa e multiplicador, ajuste por evento, mudanças de taxa imediatas ou agendadas (aplicadas sozinhas pelo agendador, com histórico e cancelamento), garantia de maker completada ou ordem cancelada quando a taxa sobe, novas telas "Séries e taxas" e "Parâmetros", API `/api/series`, `/api/series/fee_changes`, `/api/events/fee_changes`, `/api/config`. Fichas iniciais por conta. Migração v11→v12 sem perda de dados (eventos atuais ficam sem série e mantêm suas taxas). 52 + 6 + 12 testes. |
 | 15/12/2026 | **3.9.1** | **Decisão do dono: login rápido só com Google.** O "Continuar com Apple" foi retirado (exigiria Apple Developer pago). Continuam: Google e e-mail com senha + código de acesso. |
 | 15/12/2026 | **3.9** | **Os três jeitos de entrar da Kalshi:** Google, Apple e e-mail. Botão "Continuar com Apple" (Sign in with Apple pelo servidor: segredo ES256 assinado com a chave `.p8`, retorno por POST com cookie SameSite=None, checagem de state, nonce, emissor, destinatário e validade; o nome só vem na primeira vez). Login com e-mail e senha agora pede também um **código de acesso** enviado ao e-mail (vale 15 min, 5 tentativas, reenvio a cada 60 s), com a opção "confiar neste aparelho por 30 dias". Contas Google e Apple com o mesmo e-mail viram uma só. Migração v10→v11 sem perda de dados. 52 + 7 testes (6 de login após retirar a Apple). |
