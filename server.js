@@ -14,6 +14,10 @@ const ADMIN_EMAILS = (process.env.ADMIN_EMAIL || '').toLowerCase().split(',').ma
 const IS_PROD = process.env.NODE_ENV === 'production';
 const BOT_ENABLED = process.env.BOT_ENABLED !== 'false';
 const DAILY_BONUS = 5000; // 50 Fichas por dia
+const INTEREST_APY = Number(process.env.INTEREST_APY || 0.035);   // rendimento anual (Kalshi: 3,5% variável)
+const INTEREST_MIN_AVG = 25000;                                    // saldo médio mínimo no mês: 250 Fichas
+const COMBO_SPREAD = 0.05;                                         // margem do formador nas cotações de combo
+const COMBO_QUOTE_SECONDS = 15;
 const APP_URL = (process.env.APP_URL || '').replace(/\/$/, '');
 const CATEGORIES = ['Esportes', 'Política', 'Economia', 'Entretenimento', 'Música', 'Clima'];
 
@@ -249,7 +253,7 @@ function marketView(m, book) {
     id: m.id, event_id: m.event_id, title: m.title, rules: m.rules, source: m.source, close_at: m.close_at,
     status: marketStatus(m), paused: m.paused, under_review: m.under_review, outcome: m.outcome,
     chance: chance(m, bid, ask), last_price: m.last_price, bid, ask, volume: m.volume,
-    taker_fee_rate: m.taker_fee_rate, maker_fee_rate: m.maker_fee_rate, position_limit: m.position_limit,
+    taker_fee_rate: m.taker_fee_rate, maker_fee_rate: m.maker_fee_rate, position_limit: m.position_limit, max_loss_limit: m.max_loss_limit,
     recurrence: m.recurrence, settled_at: m.settled_at,
     kind: m.kind || 'binary', floor_value: m.floor_value, cap_value: m.cap_value, unit: m.unit || '',
     settle_value: m.settle_value, yes_payout: m.yes_payout,
@@ -312,7 +316,7 @@ app.get('/api/markets/:id', wrap(async (req, res) => {
   let position = null, orders = [];
   if (user) {
     position = (await pool.query('SELECT yes_qty, no_qty, yes_cost, no_cost, realized, fees_paid FROM positions WHERE user_id=$1 AND market_id=$2', [user.id, m.id])).rows[0] || null;
-    orders = (await pool.query(`SELECT id, side, price, qty, remaining, type, created_at FROM orders WHERE user_id=$1 AND market_id=$2 AND status='open' ORDER BY id DESC`, [user.id, m.id])).rows;
+    orders = (await pool.query(`SELECT id, side, price, qty, remaining, type, tif, expires_at, post_only, client_order_id, created_at FROM orders WHERE user_id=$1 AND market_id=$2 AND status='open' ORDER BY id DESC`, [user.id, m.id])).rows;
   }
   const watched = user ? (await pool.query('SELECT 1 FROM watchlist WHERE user_id=$1 AND event_id=$2', [user.id, e.id])).rowCount > 0 : false;
   res.json({ event: e, market: marketView(m, book), book, history: history.map(h => ({ t: h.created_at, p: h.price })),
@@ -358,11 +362,14 @@ app.post('/api/orders', auth, wrap(async (req, res) => {
       const committed = (await client.query(
         `SELECT COALESCE(SUM(covered_remaining),0)::int AS c FROM orders WHERE user_id=$1 AND market_id=$2 AND side=$3 AND status='open'`,
         [req.user.id, marketId, side === 'YES' ? 'NO' : 'YES'])).rows[0].c;
-      if (!qty || qty > held - committed) throw new HttpError(400, `Você pode vender no máximo ${Math.max(0, held - committed)} contratos de ${side === 'YES' ? 'Sim' : 'Não'}.`);
+      if (!qty || (qty > held - committed && !req.body.reduce_only)) throw new HttpError(400, `Você pode vender no máximo ${Math.max(0, held - committed)} contratos de ${side === 'YES' ? 'Sim' : 'Não'}.`);
       side = side === 'YES' ? 'NO' : 'YES';
       if (price != null) price = 100 - price;
     }
-    return engine.placeOrder(client, { userId: req.user.id, marketId, side, price, qty, type });
+    const b = req.body;
+    return engine.placeOrder(client, { userId: req.user.id, marketId, side, price, qty, type,
+      tif: b.tif, expiresAt: b.expires_at || null, postOnly: b.post_only, reduceOnly: b.reduce_only,
+      maxCost: b.max_cost, clientOrderId: b.client_order_id, stp: b.stp, cancelOnPause: b.cancel_on_pause });
   });
   broadcast({ type: 'market', id: marketId });
   if (result.filled > 0) scheduleBot(marketId);
@@ -372,10 +379,18 @@ app.post('/api/orders', auth, wrap(async (req, res) => {
 app.get('/api/orders', auth, wrap(async (req, res) => {
   const status = ['open', 'filled', 'cancelled'].includes(req.query.status) ? req.query.status : 'open';
   const { rows } = await pool.query(
-    `SELECT o.id, o.market_id, o.side, o.price, o.qty, o.remaining, o.type, o.status, o.created_at, m.title, e.title AS event_title
+    `SELECT o.id, o.market_id, o.side, o.price, o.qty, o.remaining, o.type, o.tif, o.expires_at, o.post_only, o.reduce_only, o.client_order_id,
+       o.stp, o.cancel_reason, o.fee_charged, o.status, o.created_at, m.title, e.title AS event_title
      FROM orders o JOIN markets m ON m.id=o.market_id JOIN events e ON e.id=m.event_id
      WHERE o.user_id=$1 AND o.status=$2 ORDER BY o.id DESC LIMIT 200`, [req.user.id, status]);
   res.json(rows);
+}));
+
+app.post('/api/orders/:id/amend', auth, wrap(async (req, res) => {
+  const r = await tx(client => engine.amendOrder(client, int(req.params.id), req.user.id, { price: req.body.price, qty: req.body.qty }));
+  const mid = (await pool.query('SELECT market_id FROM orders WHERE id=$1', [int(req.params.id)])).rows[0]?.market_id;
+  if (mid) broadcast({ type: 'market', id: mid });
+  res.json(r);
 }));
 
 app.delete('/api/orders/:id', auth, wrap(async (req, res) => {
@@ -413,14 +428,21 @@ app.get('/api/portfolio', auth, wrap(async (req, res) => {
     `SELECT s.*, m.title, e.title AS event_title FROM settlements s JOIN markets m ON m.id=s.market_id JOIN events e ON e.id=m.event_id
      WHERE s.user_id=$1 ORDER BY s.id DESC LIMIT 50`, [req.user.id])).rows;
   const fees = (await pool.query('SELECT COALESCE(SUM(fees_paid),0)::bigint AS f FROM positions WHERE user_id=$1', [req.user.id])).rows[0].f;
-  const invested = positions.reduce((s, p) => s + p.value, 0);
+  const combos = await combosWithValue(req.user.id);
+  const comboValue = combos.filter(c => c.status === 'open').reduce((s, c) => s + c.value, 0);
+  const invested = positions.reduce((s, p) => s + p.value, 0) + comboValue;
   const total = req.user.balance + reserved + invested;
-  const bonusTotal = (await pool.query('SELECT bonus_total FROM users WHERE id=$1', [req.user.id])).rows[0].bonus_total;
-  res.json({ balance: req.user.balance, reserved, invested, total, bonus: bonusTotal, pnl: total - START_BALANCE - bonusTotal, fees, positions, trades, settlements });
+  const u = (await pool.query('SELECT bonus_total, interest_total, interest_accrued FROM users WHERE id=$1', [req.user.id])).rows[0];
+  const extras = u.bonus_total + u.interest_total;
+  const comboFees = (await pool.query('SELECT COALESCE(SUM(fee),0)::bigint AS f FROM combos WHERE user_id=$1', [req.user.id])).rows[0].f;
+  res.json({ balance: req.user.balance, reserved, invested, total, bonus: u.bonus_total, interest_total: u.interest_total,
+    interest_accrued: Math.floor(u.interest_accrued), interest_apy: INTEREST_APY, pnl: total - START_BALANCE - extras,
+    fees: fees + comboFees, positions, trades, settlements, combos });
 }));
 
 app.get('/api/leaderboard', wrap(async (req, res) => {
-  const users = (await pool.query('SELECT id, name, balance, bonus_total FROM users WHERE is_bot=FALSE')).rows;
+  const users = (await pool.query('SELECT id, name, balance, bonus_total + interest_total AS bonus FROM users WHERE is_bot=FALSE')).rows;
+  const comboVal = await comboValuesByUser();
   const reserved = (await pool.query(`SELECT user_id, SUM(reserved)::bigint AS r FROM orders WHERE status='open' GROUP BY user_id`)).rows;
   const pos = (await pool.query(
     `SELECT p.user_id, p.yes_qty, p.no_qty, m.id, m.status, m.close_at, m.last_price, m.initial_price, m.outcome, m.yes_payout
@@ -432,7 +454,7 @@ app.get('/api/leaderboard', wrap(async (req, res) => {
     val[p.user_id] = (val[p.user_id] || 0) + p.yes_qty * c + p.no_qty * (100 - c);
   }
   const resv = Object.fromEntries(reserved.map(r => [r.user_id, r.r]));
-  const list = users.map(u => ({ name: u.name, bonus: u.bonus_total, total: u.balance + (resv[u.id] || 0) + (val[u.id] || 0) }))
+  const list = users.map(u => ({ name: u.name, bonus: u.bonus, total: u.balance + (resv[u.id] || 0) + (val[u.id] || 0) + (comboVal.get(u.id) || 0) }))
     .map(u => ({ name: u.name, total: u.total, pnl: u.total - START_BALANCE - u.bonus })).sort((a, b) => b.pnl - a.pnl).slice(0, 100);
   res.json(list);
 }));
@@ -445,6 +467,173 @@ app.post('/api/notifications/read', auth, wrap(async (req, res) => {
   await pool.query('UPDATE notifications SET read=TRUE WHERE user_id=$1', [req.user.id]);
   res.json({ ok: true });
 }));
+
+// ---------- preços atuais (para combos, rendimento e carteira) ----------
+async function chancesFor(ids) {
+  if (!ids.length) return new Map();
+  const ms = (await pool.query('SELECT * FROM markets WHERE id = ANY($1)', [ids])).rows;
+  const books = await booksFor(ms.map(m => m.id));
+  return new Map(ms.map(m => [m.id, { m, view: marketView(m, books.get(m.id)) }]));
+}
+function comboFair(legs, chances) {
+  let p = 1;
+  for (const l of legs) {
+    const c = chances.get(l.market_id)?.view;
+    if (!c) return 0;
+    if (c.status === 'settled') { p *= (c.outcome === l.side ? 1 : 0); continue; }
+    const py = Math.min(0.99, Math.max(0.01, c.chance / 100));
+    p *= l.side === 'YES' ? py : 1 - py;
+  }
+  return p;
+}
+async function combosWithValue(userId) {
+  const rows = (await pool.query('SELECT * FROM combos WHERE user_id=$1 ORDER BY id DESC LIMIT 100', [userId])).rows;
+  const ids = [...new Set(rows.flatMap(c => c.legs.map(l => l.market_id)))];
+  const ch = await chancesFor(ids);
+  return rows.map(c => {
+    const fair = comboFair(c.legs, ch);
+    return { ...c, fair: Math.round(fair * 1000) / 10, value: c.status === 'open' ? Math.round(fair * 100 * c.qty) : 0,
+      legs: c.legs.map(l => ({ ...l, status: ch.get(l.market_id)?.view.status, outcome: ch.get(l.market_id)?.view.outcome })) };
+  });
+}
+async function comboValuesByUser() {
+  const rows = (await pool.query(`SELECT * FROM combos WHERE status='open'`)).rows;
+  const ch = await chancesFor([...new Set(rows.flatMap(c => c.legs.map(l => l.market_id)))]);
+  const map = new Map();
+  for (const c of rows) map.set(c.user_id, (map.get(c.user_id) || 0) + Math.round(comboFair(c.legs, ch) * 100 * c.qty));
+  return map;
+}
+
+// ---------- combos (RFQ: o formador de mercado cota um preço para várias pernas juntas) ----------
+async function validateLegs(rawLegs) {
+  if (!Array.isArray(rawLegs) || rawLegs.length < 2 || rawLegs.length > 10) throw new HttpError(400, 'Um combo precisa de 2 a 10 pernas.');
+  const legs = rawLegs.map(l => ({ market_id: int(l.marketId ?? l.market_id), side: l.side === 'NO' ? 'NO' : 'YES' }));
+  const ch = await chancesFor(legs.map(l => l.market_id));
+  const events = new Set();
+  for (const l of legs) {
+    const x = ch.get(l.market_id);
+    if (!x) throw new HttpError(404, 'Mercado de uma das pernas não encontrado.');
+    if (x.view.status !== 'open' || x.m.paused) throw new HttpError(400, `"${x.m.title}" não está aberto para negociação.`);
+    if (x.m.kind === 'scalar') throw new HttpError(400, 'Mercados escalares não entram em combos.');
+    if (events.has(x.m.event_id)) throw new HttpError(400, 'Cada perna precisa ser de um evento diferente.');
+    events.add(x.m.event_id);
+    const ev = (await pool.query('SELECT title FROM events WHERE id=$1', [x.m.event_id])).rows[0];
+    l.title = x.m.title; l.event_title = ev.title;
+  }
+  return { legs, ch };
+}
+app.post('/api/combos/quote', auth, wrap(async (req, res) => {
+  const qty = int(req.body.qty);
+  if (!qty || qty < 1 || qty > 100000) throw new HttpError(400, 'Quantidade inválida.');
+  const { legs, ch } = await validateLegs(req.body.legs);
+  const fair = comboFair(legs, ch);
+  const price = Math.min(99, Math.max(1, Math.ceil(fair * 100 * (1 + COMBO_SPREAD) + 1)));
+  const feeC = engine.fee(0.07, qty, price);
+  const id = crypto.randomBytes(12).toString('hex');
+  const expires = new Date(Date.now() + COMBO_QUOTE_SECONDS * 1000);
+  await pool.query(`INSERT INTO combo_quotes (id, user_id, side, legs, qty, price, fee, expires_at) VALUES ($1,$2,'BUY',$3,$4,$5,$6,$7)`,
+    [id, req.user.id, JSON.stringify(legs), qty, price, feeC, expires]);
+  res.json({ quoteId: id, price, qty, fee: feeC, cost: price * qty + feeC, payout: 100 * qty, fair: Math.round(fair * 1000) / 10, expires_at: expires, legs });
+}));
+app.post('/api/combos/:id/sell-quote', auth, wrap(async (req, res) => {
+  const c = (await pool.query(`SELECT * FROM combos WHERE id=$1 AND user_id=$2 AND status='open'`, [int(req.params.id), req.user.id])).rows[0];
+  if (!c) throw new HttpError(404, 'Combo aberto não encontrado.');
+  const ch = await chancesFor(c.legs.map(l => l.market_id));
+  const fair = comboFair(c.legs, ch);
+  const price = Math.min(99, Math.max(0, Math.floor(fair * 100 * (1 - COMBO_SPREAD) - 1)));
+  if (price < 1) throw new HttpError(400, 'O formador de mercado não tem oferta de compra para este combo agora.');
+  const feeC = engine.fee(0.07, c.qty, price);
+  const id = crypto.randomBytes(12).toString('hex');
+  const expires = new Date(Date.now() + COMBO_QUOTE_SECONDS * 1000);
+  await pool.query(`INSERT INTO combo_quotes (id, user_id, combo_id, side, legs, qty, price, fee, expires_at) VALUES ($1,$2,$3,'SELL',$4,$5,$6,$7,$8)`,
+    [id, req.user.id, c.id, JSON.stringify(c.legs), c.qty, price, feeC, expires]);
+  res.json({ quoteId: id, price, qty: c.qty, fee: feeC, receive: price * c.qty - feeC, expires_at: expires });
+}));
+app.post('/api/combos/accept', auth, wrap(async (req, res) => {
+  const r = await tx(async client => {
+    await engine.lock(client);
+    const q = (await client.query(`SELECT * FROM combo_quotes WHERE id=$1 AND user_id=$2 FOR UPDATE`, [String(req.body.quoteId || ''), req.user.id])).rows[0];
+    if (!q || q.used) throw new HttpError(400, 'Cotação inválida ou já usada.');
+    if (new Date(q.expires_at) <= new Date()) throw new HttpError(400, 'A cotação venceu. Peça uma nova.');
+    await client.query('UPDATE combo_quotes SET used=TRUE WHERE id=$1', [q.id]);
+    const botId = await bot.botId(pool);
+    if (q.side === 'BUY') {
+      const ms = (await client.query('SELECT id, status, paused, close_at FROM markets WHERE id = ANY($1)', [q.legs.map(l => l.market_id)])).rows;
+      if (ms.length !== q.legs.length || ms.some(m => m.status !== 'open' || m.paused || new Date(m.close_at) <= new Date()))
+        throw new HttpError(400, 'Uma das pernas não está mais aberta. Monte o combo de novo.');
+      if (!(await engine.moveBalance(client, req.user.id, -(q.price * q.qty + q.fee)))) throw new HttpError(400, 'Saldo insuficiente para este combo.');
+      if (!(await engine.moveBalance(client, botId, -((100 - q.price) * q.qty)))) throw new HttpError(400, 'O formador de mercado não pode cobrir este combo agora.');
+      const c = (await client.query(`INSERT INTO combos (user_id, maker_id, legs, qty, price, fee) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+        [req.user.id, botId, JSON.stringify(q.legs), q.qty, q.price, q.fee])).rows[0];
+      return { ok: true, comboId: c.id, cost: q.price * q.qty + q.fee };
+    }
+    const c = (await client.query(`SELECT * FROM combos WHERE id=$1 AND user_id=$2 AND status='open' FOR UPDATE`, [q.combo_id, req.user.id])).rows[0];
+    if (!c) throw new HttpError(400, 'Este combo não está mais aberto.');
+    const receive = q.price * c.qty - q.fee;
+    await engine.moveBalance(client, req.user.id, receive);
+    await engine.moveBalance(client, c.maker_id, (100 - q.price) * c.qty);
+    await client.query(`UPDATE combos SET status='sold', payout=$2, fee=fee+$3, closed_at=NOW() WHERE id=$1`, [c.id, q.price * c.qty, q.fee]);
+    return { ok: true, comboId: c.id, received: receive };
+  });
+  res.json(r);
+}));
+app.get('/api/combos', auth, wrap(async (req, res) => res.json(await combosWithValue(req.user.id))));
+
+// ---------- rendimento (APY), igual à Kalshi: sobre saldo + posições, diário, pago no fim do mês ----------
+async function portfolioValueAll() {
+  const users = (await pool.query('SELECT id, balance FROM users WHERE is_bot=FALSE')).rows;
+  const resv = new Map((await pool.query(`SELECT user_id, SUM(reserved)::bigint AS r FROM orders WHERE status='open' GROUP BY user_id`)).rows.map(r => [r.user_id, r.r]));
+  const pos = (await pool.query(`SELECT user_id, market_id, yes_qty, no_qty FROM positions WHERE yes_qty>0 OR no_qty>0`)).rows;
+  const ch = await chancesFor([...new Set(pos.map(p => p.market_id))]);
+  const val = new Map();
+  for (const p of pos) { const c = ch.get(p.market_id).view.chance; val.set(p.user_id, (val.get(p.user_id) || 0) + p.yes_qty * c + p.no_qty * (100 - c)); }
+  const cv = await comboValuesByUser();
+  return users.map(u => ({ id: u.id, value: u.balance + (resv.get(u.id) || 0) + (val.get(u.id) || 0) + (cv.get(u.id) || 0) }));
+}
+async function runInterestDay(day) {           // day = 'AAAA-MM-DD' (fechamento daquele dia)
+  const list = await portfolioValueAll();
+  let accrued = 0;
+  for (const u of list) {
+    const a = u.value * INTEREST_APY / 365;
+    const r = await pool.query(`INSERT INTO portfolio_daily (user_id, day, value, accrued) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, [u.id, day, u.value, a]);
+    if (r.rowCount) { await pool.query('UPDATE users SET interest_accrued=interest_accrued+$2 WHERE id=$1', [u.id, a]); accrued++; }
+  }
+  const d = new Date(day + 'T12:00:00Z');
+  const lastOfMonth = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate() === d.getUTCDate();
+  let paid = 0;
+  if (lastOfMonth) {
+    const month = day.slice(0, 7), key = 'interest_paid_' + month;
+    const done = (await pool.query('SELECT 1 FROM meta WHERE key=$1', [key])).rowCount;
+    if (!done) {
+      await tx(async client => {
+        await client.query(`INSERT INTO meta (key, value) VALUES ($1, NOW()::text)`, [key]);
+        const rows = (await client.query(
+          `SELECT u.id, u.interest_accrued, AVG(pd.value) AS avg FROM users u JOIN portfolio_daily pd ON pd.user_id=u.id
+           AND to_char(pd.day,'YYYY-MM')=$1 WHERE u.is_bot=FALSE GROUP BY u.id, u.interest_accrued`, [month])).rows;
+        for (const u of rows) {
+          const amount = Math.floor(u.interest_accrued);
+          if (Number(u.avg) >= INTEREST_MIN_AVG && amount > 0) {
+            await client.query('UPDATE users SET balance=balance+$2, interest_total=interest_total+$2 WHERE id=$1', [u.id, amount]);
+            await client.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)',
+              [u.id, `Rendimento de ${month}: você recebeu ${(amount / 100).toFixed(2)} Fichas (${(INTEREST_APY * 100).toFixed(2)}% ao ano sobre saldo e posições).`, '#/carteira']);
+            paid++;
+          }
+        }
+        await client.query('UPDATE users SET interest_accrued=0');
+      });
+    }
+  }
+  await pool.query(`INSERT INTO meta (key, value) VALUES ('interest_last_day', $1) ON CONFLICT (key) DO UPDATE SET value=$1`, [day]);
+  return { day, users: accrued, paid };
+}
+async function interestCatchUp() {
+  const y = (await pool.query(`SELECT to_char((NOW() AT TIME ZONE 'America/Sao_Paulo')::date - 1, 'YYYY-MM-DD') AS d`)).rows[0].d;
+  const last = (await pool.query(`SELECT value FROM meta WHERE key='interest_last_day'`)).rows[0]?.value;
+  if (last && last >= y) return;
+  // Começa a contar a partir de ontem (sem retroativo na primeira execução); cobre até 40 dias sem servidor.
+  let day = last ? new Date(new Date(last + 'T12:00:00Z').getTime() + 864e5).toISOString().slice(0, 10) : y;
+  for (let i = 0; i < 40 && day <= y; i++) { await runInterestDay(day); day = new Date(new Date(day + 'T12:00:00Z').getTime() + 864e5).toISOString().slice(0, 10); }
+}
 
 // ---------- administrador ----------
 app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
@@ -468,6 +657,7 @@ app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
   const taker = Math.min(0.2, Math.max(0, Number(b.taker_fee_rate ?? 0.07)));
   const maker = Math.min(0.2, Math.max(0, Number(b.maker_fee_rate ?? 0)));
   const limit = Math.min(10000000, Math.max(1, int(b.position_limit) || 25000));
+  const maxLoss = Math.round(Math.min(1e9, Math.max(1, Number(b.max_loss_limit) || 25000)) * 100); // em Fichas → centavos
   const recurrence = ['daily', 'weekly'].includes(b.recurrence) ? b.recurrence : 'none';
   const id = await tx(async client => {
     const ev = await client.query('INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
@@ -481,9 +671,9 @@ app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
         ? `Cada contrato de SIM paga (valor − ${floor}) ÷ (${cap} − ${floor}) × 100¢, limitado entre 0¢ e 100¢; cada NÃO paga o restante.`
         : outcomes.length ? `Resolve como SIM se o resultado for "${mTitle}".` : 'Resolve como SIM se o evento acontecer.');
       const m = await client.query(
-        `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, floor_value, cap_value, unit)
-         VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
-        [ev.rows[0].id, mTitle, rules.slice(0, 3000), String(b.source || '').slice(0, 300), closeAt, p, taker, maker, limit, recurrence, sort++, kind, floor, cap, unit]);
+        `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, floor_value, cap_value, unit, max_loss_limit)
+         VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+        [ev.rows[0].id, mTitle, rules.slice(0, 3000), String(b.source || '').slice(0, 300), closeAt, p, taker, maker, limit, recurrence, sort++, kind, floor, cap, unit, maxLoss]);
       await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [m.rows[0].id, p]);
     }
     return ev.rows[0].id;
@@ -503,7 +693,7 @@ app.post('/api/admin/markets/:id/pause', auth, adminOnly, wrap(async (req, res) 
   await tx(async client => {
     await engine.lock(client);
     await client.query('UPDATE markets SET paused=$2 WHERE id=$1', [id, paused]);
-    if (paused) await engine.cancelAllOrders(client, id);
+    if (paused) await engine.cancelAllOrders(client, id, 'paused', true); // como na Kalshi: só as ordens marcadas "cancelar ao pausar"
   });
   if (!paused) scheduleBot(id);
   broadcast({ type: 'market', id }); res.json({ ok: true });
@@ -533,6 +723,11 @@ app.post('/api/admin/users/:id/reset-link', auth, adminOnly, wrap(async (req, re
   if (!u) throw new HttpError(404, 'Usuário não encontrado.');
   res.json({ link: await createResetLink(req, u.id) });
 }));
+app.post('/api/admin/interest/run', auth, adminOnly, wrap(async (req, res) => {
+  const day = String(req.body.day || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new HttpError(400, 'Informe o dia no formato AAAA-MM-DD.');
+  res.json(await runInterestDay(day));
+}));
 app.get('/api/admin/stats', auth, adminOnly, wrap(async (req, res) => {
   const q = async s => (await pool.query(s)).rows[0];
   res.json({
@@ -556,6 +751,11 @@ app.use((err, req, res, next) => {
 // ---------- tarefas automáticas ----------
 async function scheduler() {
   try {
+    // 0) Ordens com vencimento
+    const exp = await tx(client => engine.expireOrders(client));
+    for (const mid of new Set(exp.map(o => o.market_id))) broadcast({ type: 'market', id: mid });
+    // 0b) Rendimento diário (APY)
+    await interestCatchUp();
     // 1) Encerramento automático no horário
     const due = (await pool.query(`SELECT * FROM markets WHERE status='open' AND close_at <= NOW()`)).rows;
     for (const m of due) {
@@ -575,9 +775,9 @@ async function scheduler() {
           const siblings = (await client.query('SELECT * FROM markets WHERE event_id=$1 ORDER BY sort', [ev.id])).rows;
           for (const s of siblings) {
             const nm = await client.query(
-              `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, floor_value, cap_value, unit)
-               VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
-              [ne.rows[0].id, s.title, s.rules, s.source, next, s.initial_price, s.taker_fee_rate, s.maker_fee_rate, s.position_limit, s.recurrence, s.sort, s.kind, s.floor_value, s.cap_value, s.unit]);
+              `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, floor_value, cap_value, unit, max_loss_limit)
+               VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+              [ne.rows[0].id, s.title, s.rules, s.source, next, s.initial_price, s.taker_fee_rate, s.maker_fee_rate, s.position_limit, s.recurrence, s.sort, s.kind, s.floor_value, s.cap_value, s.unit, s.max_loss_limit]);
             await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [nm.rows[0].id, s.initial_price]);
           }
         });
@@ -588,7 +788,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v2.1 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v3.0 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

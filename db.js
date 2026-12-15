@@ -10,7 +10,7 @@ if (!connectionString) { console.error('DATABASE_URL não definida.'); process.e
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -209,6 +209,61 @@ CREATE TABLE IF NOT EXISTS watchlist (
 UPDATE markets SET yes_payout = CASE outcome WHEN 'YES' THEN 100 WHEN 'NO' THEN 0 END WHERE status='settled' AND yes_payout IS NULL;
 `;
 
+// v4: regras completas da Kalshi — tipos de ordem, limite por perda máxima, taxa arredondada por ordem,
+// rendimento (APY) e combos. Também só acrescenta.
+const SCHEMA_V4 = `
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS tif TEXT NOT NULL DEFAULT 'gtc';                 -- gtc | ioc | fok
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS post_only BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS reduce_only BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS max_cost BIGINT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_order_id TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS stp TEXT NOT NULL DEFAULT 'taker_at_cross';     -- taker_at_cross | maker
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_on_pause BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS fee_exact DOUBLE PRECISION NOT NULL DEFAULT 0;   -- taxa exata acumulada (centavos)
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS fee_charged BIGINT NOT NULL DEFAULT 0;           -- taxa cobrada (arredondada p/ cima)
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_client_id ON orders(user_id, client_order_id) WHERE client_order_id IS NOT NULL;
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS max_loss_limit BIGINT NOT NULL DEFAULT 2500000;  -- limite de perda máxima (centavos)
+ALTER TABLE users ADD COLUMN IF NOT EXISTS interest_accrued DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS interest_total BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS portfolio_daily (
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day DATE NOT NULL,
+  value BIGINT NOT NULL,
+  accrued DOUBLE PRECISION NOT NULL,
+  PRIMARY KEY (user_id, day)
+);
+CREATE TABLE IF NOT EXISTS combo_quotes (
+  id TEXT PRIMARY KEY,
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  combo_id INT,                                   -- preenchido em cotações de venda
+  side TEXT NOT NULL,                             -- BUY | SELL
+  legs JSONB NOT NULL,
+  qty INT NOT NULL,
+  price INT NOT NULL,
+  fee BIGINT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS combos (
+  id SERIAL PRIMARY KEY,
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  maker_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  legs JSONB NOT NULL,                            -- [{market_id, side, title, event_title}]
+  qty INT NOT NULL,
+  price INT NOT NULL,                             -- preço pago por contrato (centavos)
+  fee BIGINT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',            -- open | won | lost | sold
+  payout BIGINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  closed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_combos_user ON combos(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_orders_expiry ON orders(expires_at) WHERE status='open' AND expires_at IS NOT NULL;
+`;
+
 async function createEvent(e) {
   const ev = await pool.query(
     'INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
@@ -247,6 +302,7 @@ async function init() {
   }
   await pool.query(SCHEMA);
   await pool.query(SCHEMA_V3);
+  await pool.query(SCHEMA_V4);
   if (current >= 2 && current < 3) {
     console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
     await createEvent(SCALAR_EXAMPLE);

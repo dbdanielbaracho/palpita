@@ -97,14 +97,24 @@ async function applySide(client, order, qty, price, feeCents) {
 
 async function saveOrder(client, o) {
   await client.query(
-    `UPDATE orders SET remaining=$2, covered_remaining=$3, reserved=$4, status=$5, updated_at=NOW() WHERE id=$1`,
-    [o.id, o.remaining, o.covered_remaining, o.reserved, o.status]);
+    `UPDATE orders SET remaining=$2, covered_remaining=$3, reserved=$4, status=$5, fee_exact=$6, fee_charged=$7,
+       cancel_reason=$8, qty=$9, updated_at=NOW() WHERE id=$1`,
+    [o.id, o.remaining, o.covered_remaining, o.reserved, o.status, o.fee_exact || 0, o.fee_charged || 0, o.cancel_reason || null, o.qty]);
 }
 
-async function cancelOrderRow(client, o) {
+async function cancelOrderRow(client, o, reason = 'user') {
   if (o.reserved > 0) await moveBalance(client, o.user_id, o.reserved);
-  o.reserved = 0; o.status = 'cancelled';
+  o.reserved = 0; o.status = 'cancelled'; o.cancel_reason = reason;
   await saveOrder(client, o);
+}
+
+// Taxa arredondada POR ORDEM (como a Kalshi): a ordem acumula a taxa exata de todas as suas execuções
+// (como taker e como maker) e paga sempre o arredondamento para cima do total acumulado.
+function feeExact(rate, qty, price) { return rate ? rate * qty * price * (100 - price) / 100 : 0; }
+function orderFee(order, rate, qty, price) {
+  const exact = (order.fee_exact || 0) + feeExact(rate, qty, price);
+  const charged = Math.max(order.fee_charged || 0, Math.ceil(exact - 1e-9));
+  return { fee: charged - (order.fee_charged || 0), exact, charged };
 }
 
 // Quanto da posição oposta ainda está livre para cobrir novas ordens de venda
@@ -117,85 +127,143 @@ async function freeOpposite(client, userId, marketId, side) {
   return { pos, free: Math.max(0, opp - r.rows[0].c) };
 }
 
+const expired = o => o.expires_at && new Date(o.expires_at) <= new Date();
+
 /**
- * Coloca uma ordem (dentro de uma transação já aberta).
- * @param {{userId:number, marketId:number, side:'YES'|'NO', price?:number, qty:number, type:'limit'|'market'}} p
+ * Coloca uma ordem (dentro de uma transação já aberta). Opções iguais às da API da Kalshi:
+ *  type: 'limit' | 'market'           (a mercado = limite em 99¢ com 'ioc')
+ *  tif: 'gtc' | 'ioc' | 'fok'         (até cancelar | executa o possível e cancela o resto | tudo ou nada)
+ *  expiresAt                          (só com 'gtc': a ordem vence sozinha nessa hora)
+ *  postOnly                           (só maker: recusada se fosse executar na hora)
+ *  reduceOnly                         (só reduz posição existente; exige 'ioc')
+ *  maxCost (centavos)                 (custo máximo incluindo taxa; implica 'fok')
+ *  clientOrderId                      (identificador do cliente; não pode repetir)
+ *  stp: 'taker_at_cross' | 'maker'    (proteção contra autonegociação)
+ *  cancelOnPause                      (cancela a ordem se o mercado for pausado)
  */
 async function placeOrder(client, p) {
   await lock(client);
   const side = p.side === 'NO' ? 'NO' : p.side === 'YES' ? 'YES' : null;
   const type = p.type === 'market' ? 'market' : 'limit';
   const qty = Number(p.qty);
-  const price = type === 'market' ? 99 : Number(p.price);
+  let price = type === 'market' ? 99 : Number(p.price);
+  let tif = ['gtc', 'ioc', 'fok'].includes(p.tif) ? p.tif : (type === 'market' ? 'ioc' : 'gtc');
+  if (type === 'market' && tif === 'gtc') tif = 'ioc';
+  const maxCost = p.maxCost !== undefined && p.maxCost !== null && p.maxCost !== '' ? Number(p.maxCost) : null;
+  if (maxCost !== null) tif = 'fok';
+  const stp = p.stp === 'maker' ? 'maker' : 'taker_at_cross';
+  const expiresAt = p.expiresAt ? new Date(p.expiresAt) : null;
+  const postOnly = !!p.postOnly, reduceOnly = !!p.reduceOnly, cancelOnPause = !!p.cancelOnPause;
+  const clientOrderId = p.clientOrderId ? String(p.clientOrderId).slice(0, 100) : null;
+
   if (!side) throw new TradeError('Escolha Sim ou Não.');
   if (!Number.isInteger(qty) || qty < 1 || qty > 1000000) throw new TradeError('Quantidade inválida (número inteiro de contratos).');
   if (!Number.isInteger(price) || price < 1 || price > 99) throw new TradeError('Preço inválido: use de 1¢ a 99¢.');
+  if (maxCost !== null && (!Number.isInteger(maxCost) || maxCost < 1)) throw new TradeError('Custo máximo inválido.');
+  if (expiresAt) {
+    if (isNaN(expiresAt)) throw new TradeError('Data de vencimento inválida.');
+    if (tif !== 'gtc') throw new TradeError('Vencimento só pode ser usado em ordem "até cancelar".');
+    if (expiresAt <= new Date()) throw new TradeError('O vencimento precisa ser no futuro.');
+  }
+  if (postOnly && (type !== 'limit' || tif !== 'gtc')) throw new TradeError('"Só maker" só vale para ordem limitada "até cancelar".');
+  if (reduceOnly && tif !== 'ioc') throw new TradeError('"Só reduzir" só pode ser usado com "imediata ou cancela" (ou a mercado).');
 
   const m = await getMarket(client, p.marketId);
   const why = tradable(m); if (why) throw new TradeError(why);
   const user = (await client.query('SELECT id, balance, is_bot FROM users WHERE id=$1', [p.userId])).rows[0];
-
-  const { pos, free } = await freeOpposite(client, p.userId, m.id, side);
-  const covered = Math.min(qty, free);
-
-  // Limite de posição (contratos de exposição no lado comprado, incluindo ordens abertas)
-  if (!user.is_bot) {
-    const pend = (await client.query(
-      `SELECT COALESCE(SUM(remaining - covered_remaining),0)::int AS q FROM orders WHERE user_id=$1 AND market_id=$2 AND side=$3 AND status='open'`,
-      [p.userId, m.id, side])).rows[0].q;
-    const sameQty = side === 'YES' ? pos.yes_qty : pos.no_qty;
-    if (sameQty + pend + (qty - covered) > m.position_limit)
-      throw new TradeError(`Limite de posição deste mercado: ${m.position_limit.toLocaleString('pt-BR')} contratos.`);
+  if (clientOrderId) {
+    const dup = await client.query('SELECT 1 FROM orders WHERE user_id=$1 AND client_order_id=$2', [p.userId, clientOrderId]);
+    if (dup.rowCount) throw new TradeError('Já existe uma ordem com este client_order_id.', 409);
   }
 
-  // Saldo mínimo: colateral da parte não coberta no preço limite
-  if (type === 'limit' && user.balance < (qty - covered) * price)
-    throw new TradeError(`Saldo insuficiente. Esta ordem precisa de ${((qty - covered) * price / 100).toFixed(2)} Fichas de garantia.`);
+  const { pos, free } = await freeOpposite(client, p.userId, m.id, side);
+  let wanted = qty;
+  if (reduceOnly) {
+    wanted = Math.min(qty, free);
+    if (wanted < 1) throw new TradeError('"Só reduzir": você não tem posição do lado oposto para reduzir.');
+  }
+  const covered = Math.min(wanted, free);
+
+  // Limite de posição = PERDA MÁXIMA em Fichas (regra da Kalshi), contando posição + garantias de ordens abertas
+  if (!user.is_bot) {
+    const resv = (await client.query(
+      `SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND market_id=$2 AND status='open'`, [p.userId, m.id])).rows[0].r;
+    const exposure = pos.yes_cost + pos.no_cost + resv + (wanted - covered) * price;
+    if (exposure > m.max_loss_limit)
+      throw new TradeError(`Limite de posição deste mercado: perda máxima de ${(m.max_loss_limit / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2 })} Fichas.`);
+  }
+
+  if (type === 'limit' && tif === 'gtc' && user.balance < (wanted - covered) * price)
+    throw new TradeError(`Saldo insuficiente. Esta ordem precisa de ${((wanted - covered) * price / 100).toFixed(2)} Fichas de garantia.`);
+
+  // Livro do lado oposto que cruza com esta ordem (melhor preço primeiro; mesmo preço, mais antiga primeiro)
+  const book = (await client.query(
+    `SELECT * FROM orders WHERE market_id=$1 AND side=$2 AND status='open' AND price >= $3 ORDER BY price DESC, id ASC`,
+    [m.id, other(side), 100 - price])).rows;
+  const live = book.filter(o => !expired(o));
+
+  if (postOnly && live.length) throw new TradeError('Ordem "só maker" recusada: ela executaria na hora contra o livro.');
+
+  // Tudo ou nada / custo máximo: simula antes de executar
+  if (tif === 'fok') {
+    let left = wanted, cost = 0, exact = 0;
+    for (const mk of live) {
+      if (left <= 0) break;
+      if (mk.user_id === p.userId) { if (stp === 'maker') continue; break; }
+      const q = Math.min(left, mk.remaining), tp = 100 - mk.price;
+      cost += q * tp; exact += feeExact(m.taker_fee_rate, q, tp); left -= q;
+    }
+    if (left > 0) throw new TradeError('Tudo ou nada: não há contratos suficientes no livro para executar a ordem inteira agora.');
+    const total = cost + Math.ceil(exact - 1e-9);
+    if (maxCost !== null && total > maxCost) throw new TradeError(`Custo máximo excedido: a ordem custaria ${(total / 100).toFixed(2)} Fichas (com taxa).`);
+  }
 
   const ins = await client.query(
-    `INSERT INTO orders (user_id, market_id, side, price, qty, remaining, covered_remaining, reserved, type)
-     VALUES ($1,$2,$3,$4,$5,$5,$6,0,$7) RETURNING *`, [p.userId, m.id, side, price, qty, covered, type]);
+    `INSERT INTO orders (user_id, market_id, side, price, qty, remaining, covered_remaining, reserved, type, tif, expires_at,
+       post_only, reduce_only, max_cost, client_order_id, stp, cancel_on_pause)
+     VALUES ($1,$2,$3,$4,$5,$5,$6,0,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
+    [p.userId, m.id, side, price, wanted, covered, type, tif, expiresAt, postOnly, reduceOnly, maxCost, clientOrderId, stp, cancelOnPause]);
   const order = ins.rows[0];
 
-  // Casamento com o livro (melhor preço primeiro; mesmo preço, ordem mais antiga primeiro)
-  const makers = (await client.query(
-    `SELECT * FROM orders WHERE market_id=$1 AND side=$2 AND status='open' AND price >= $3 AND user_id<>$4
-     ORDER BY price DESC, id ASC`, [m.id, other(side), 100 - price, p.userId])).rows;
-
-  let filled = 0, spent = 0, fees = 0, lastYes = null, stoppedForFunds = false;
+  let filled = 0, spent = 0, fees = 0, lastYes = null, stoppedForFunds = false, selfStop = false;
   const makerFills = new Map();
 
-  for (const mk of makers) {
+  for (const mk of book) {
     if (order.remaining <= 0) break;
+    if (expired(mk)) { await cancelOrderRow(client, mk, 'expired'); continue; }
+    if (mk.user_id === p.userId) {
+      // Proteção contra autonegociação (igual à Kalshi)
+      if (stp === 'maker') { await cancelOrderRow(client, mk, 'self_trade'); continue; }
+      selfStop = true; break;   // taker_at_cross: a ordem que chegou para aqui e o resto é cancelado
+    }
     const tPrice = 100 - mk.price;
     let q = Math.min(order.remaining, mk.remaining);
-    // Taker: tenta a quantidade máxima que o saldo permite
     while (q > 0) {
-      const tFee = fee(m.taker_fee_rate, q, tPrice);
+      const tf = orderFee(order, m.taker_fee_rate, q, tPrice);
       await client.query('SAVEPOINT fill');
       const oSnap = { ...order };
-      const okT = await applySide(client, order, q, tPrice, tFee);
+      const okT = await applySide(client, order, q, tPrice, tf.fee);
       if (!okT) { await client.query('ROLLBACK TO SAVEPOINT fill'); Object.assign(order, oSnap); q = Math.floor(q / 2); continue; }
-      const mFee = fee(m.maker_fee_rate, q, mk.price);
+      const mf = orderFee(mk, m.maker_fee_rate, q, mk.price);
       const mkSnap = { ...mk };
-      const okM = await applySide(client, mk, q, mk.price, mFee);
+      const okM = await applySide(client, mk, q, mk.price, mf.fee);
       if (!okM) {
-        // O maker não tem mais como honrar a ordem: desfaz e cancela a ordem dele
         await client.query('ROLLBACK TO SAVEPOINT fill');
-        Object.assign(order, oSnap);
-        Object.assign(mk, mkSnap);
-        await cancelOrderRow(client, mk);
+        Object.assign(order, oSnap); Object.assign(mk, mkSnap);
+        await cancelOrderRow(client, mk, 'insufficient_funds');
         q = -1; break;
       }
       await client.query('RELEASE SAVEPOINT fill');
+      order.fee_exact = tf.exact; order.fee_charged = tf.charged;
+      mk.fee_exact = mf.exact; mk.fee_charged = mf.charged;
       order.remaining -= q; mk.remaining -= q;
       if (mk.remaining === 0) { mk.status = 'filled'; if (mk.reserved > 0) { await moveBalance(client, mk.user_id, mk.reserved); mk.reserved = 0; } }
       await saveOrder(client, mk);
       const yesPrice = side === 'YES' ? tPrice : mk.price;
       await client.query(
         `INSERT INTO trades (market_id, taker_user, maker_user, taker_order, maker_order, taker_side, yes_price, qty, taker_fee, maker_fee)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [m.id, p.userId, mk.user_id, order.id, mk.id, side, yesPrice, q, tFee, mFee]);
-      filled += q; spent += q * tPrice; fees += tFee; lastYes = yesPrice;
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [m.id, p.userId, mk.user_id, order.id, mk.id, side, yesPrice, q, tf.fee, mf.fee]);
+      filled += q; spent += q * tPrice; fees += tf.fee; lastYes = yesPrice;
       const agg = makerFills.get(mk.id) || { user: mk.user_id, side: mk.side, qty: 0, price: mk.price };
       agg.qty += q; makerFills.set(mk.id, agg);
       break;
@@ -203,17 +271,20 @@ async function placeOrder(client, p) {
     if (q === 0) { stoppedForFunds = true; break; }
   }
 
-  // O que sobrou: ordem limitada fica no livro (com colateral travado); ordem a mercado é cancelada
-  if (order.remaining > 0 && type === 'limit') {
+  if (tif === 'fok' && order.remaining > 0)
+    throw new TradeError(stoppedForFunds ? 'Tudo ou nada: saldo insuficiente para executar a ordem inteira.' : 'Tudo ou nada: não foi possível executar a ordem inteira.');
+
+  // O que sobrou: 'gtc' fica no livro com garantia travada; 'ioc' e mercado cancelam o resto
+  if (order.remaining > 0 && tif === 'gtc' && !selfStop) {
     const uncovered = Math.max(0, order.remaining - order.covered_remaining);
     const need = uncovered * price;
-    if (await moveBalance(client, order.user_id, -need)) {
-      order.reserved += need; order.status = 'open';
-    } else {
-      order.status = 'cancelled'; // saldo acabou durante a execução
-    }
+    if (await moveBalance(client, order.user_id, -need)) { order.reserved += need; order.status = 'open'; }
+    else { order.status = 'cancelled'; order.cancel_reason = 'insufficient_funds'; }
+  } else if (order.remaining > 0) {
+    order.status = 'cancelled';
+    order.cancel_reason = selfStop ? 'self_trade' : tif;
   } else {
-    order.status = order.remaining === 0 ? 'filled' : 'cancelled';
+    order.status = 'filled';
   }
   if (order.status === 'cancelled' && order.reserved > 0) { await moveBalance(client, order.user_id, order.reserved); order.reserved = 0; }
   await saveOrder(client, order);
@@ -225,12 +296,13 @@ async function placeOrder(client, p) {
       await notify(client, f.user, `Sua ordem de ${f.side === 'YES' ? 'SIM' : 'NÃO'} a ${f.price}¢ executou ${f.qty} contrato(s) em "${m.title}".`, `#/mercado/${m.id}`);
     }
   }
-  if (type === 'market' && filled === 0 && !stoppedForFunds && makers.length === 0)
+  if (type === 'market' && filled === 0 && !stoppedForFunds && !selfStop && !live.some(o => o.user_id !== p.userId))
     throw new TradeError('Não há ofertas no livro para executar agora. Use uma ordem limitada.');
-  if (filled === 0 && stoppedForFunds && type === 'market') throw new TradeError('Saldo insuficiente para executar.');
+  if (filled === 0 && stoppedForFunds && tif !== 'gtc') throw new TradeError('Saldo insuficiente para executar.');
 
   return { orderId: order.id, status: order.status, filled, resting: order.status === 'open' ? order.remaining : 0,
-    avgPrice: filled ? spent / filled : 0, cost: spent, fees, marketId: m.id };
+    avgPrice: filled ? spent / filled : 0, cost: spent, fees, marketId: m.id, cancelReason: order.cancel_reason || null,
+    clientOrderId };
 }
 
 async function cancelOrder(client, orderId, userId, isAdmin = false) {
@@ -239,13 +311,55 @@ async function cancelOrder(client, orderId, userId, isAdmin = false) {
   const o = rows[0];
   if (!o || (o.user_id !== userId && !isAdmin)) throw new TradeError('Ordem não encontrada.', 404);
   if (o.status !== 'open') throw new TradeError('Esta ordem não está aberta.');
-  await cancelOrderRow(client, o);
+  await cancelOrderRow(client, o, isAdmin && o.user_id !== userId ? 'admin' : 'user');
   return o;
 }
 
-async function cancelAllOrders(client, marketId) {
-  const { rows } = await client.query(`SELECT * FROM orders WHERE market_id=$1 AND status='open'`, [marketId]);
-  for (const o of rows) await cancelOrderRow(client, o);
+/**
+ * Alterar ordem (amend da Kalshi). Só diminuir a quantidade no mesmo preço mantém a prioridade na fila;
+ * mudar o preço ou aumentar a quantidade cancela e cria uma nova ordem (vai para o fim da fila).
+ */
+async function amendOrder(client, orderId, userId, { price, qty }) {
+  await lock(client);
+  const o = (await client.query('SELECT * FROM orders WHERE id=$1', [orderId])).rows[0];
+  if (!o || o.user_id !== userId) throw new TradeError('Ordem não encontrada.', 404);
+  if (o.status !== 'open') throw new TradeError('Esta ordem não está aberta.');
+  const newPrice = price === undefined || price === null || price === '' ? o.price : Number(price);
+  const newQty = qty === undefined || qty === null || qty === '' ? o.remaining : Number(qty);
+  if (!Number.isInteger(newQty) || newQty < 1) throw new TradeError('Quantidade inválida.');
+  if (!Number.isInteger(newPrice) || newPrice < 1 || newPrice > 99) throw new TradeError('Preço inválido: use de 1¢ a 99¢.');
+  if (newPrice === o.price && newQty === o.remaining) return { orderId: o.id, status: 'open', resting: o.remaining, kept: true };
+  if (newPrice === o.price && newQty < o.remaining) {
+    // Diminuir: mantém a prioridade. Libera primeiro a parte com garantia travada.
+    const dec = o.remaining - newQty;
+    const uncovered = o.remaining - o.covered_remaining;
+    const fromUnc = Math.min(dec, uncovered);
+    const release = Math.min(o.reserved, fromUnc * o.price);
+    if (release > 0) await moveBalance(client, o.user_id, release);
+    o.reserved -= release;
+    o.covered_remaining -= (dec - fromUnc);
+    o.remaining = newQty; o.qty -= dec;
+    await saveOrder(client, o);
+    return { orderId: o.id, status: 'open', resting: o.remaining, kept: true };
+  }
+  await cancelOrderRow(client, o, 'amended');
+  const r = await placeOrder(client, { userId, marketId: o.market_id, side: o.side, price: newPrice, qty: newQty, type: 'limit', tif: 'gtc',
+    expiresAt: o.expires_at, postOnly: o.post_only, stp: o.stp, cancelOnPause: o.cancel_on_pause });
+  return { ...r, kept: false, replaced: o.id };
+}
+
+// Cancela ordens vencidas (chamado pelo agendador)
+async function expireOrders(client) {
+  await lock(client);
+  const { rows } = await client.query(`SELECT * FROM orders WHERE status='open' AND expires_at IS NOT NULL AND expires_at <= NOW()`);
+  for (const o of rows) await cancelOrderRow(client, o, 'expired');
+  return rows;
+}
+
+async function cancelAllOrders(client, marketId, reason = 'market_closed', onlyCancelOnPause = false) {
+  const { rows } = await client.query(
+    `SELECT * FROM orders WHERE market_id=$1 AND status='open' ${onlyCancelOnPause ? 'AND cancel_on_pause=TRUE' : ''}`, [marketId]);
+  for (const o of rows) await cancelOrderRow(client, o, reason);
   return rows.length;
 }
 
@@ -311,7 +425,30 @@ async function settleMarket(client, marketId, outcome, cascade = true, value = n
       for (const o of others) { await settleMarket(client, o.id, 'NO', false); cascaded++; }
     }
   }
-  return { winners, paid, cascaded, yesPay };
+  const combos = await settleCombos(client, marketId);
+  return { winners, paid, cascaded, yesPay, combos };
+}
+
+// Combos: quando uma perna é liquidada, verifica os combos que a contêm.
+// Paga 100¢ por contrato se TODAS as pernas acertarem; perde tudo se QUALQUER perna errar.
+async function settleCombos(client, marketId) {
+  const { rows } = await client.query(`SELECT * FROM combos WHERE status='open' AND legs @> $1::jsonb`, [JSON.stringify([{ market_id: marketId }])]);
+  let n = 0;
+  for (const c of rows) {
+    const ids = c.legs.map(l => l.market_id);
+    const ms = (await client.query('SELECT id, status, outcome FROM markets WHERE id = ANY($1)', [ids])).rows;
+    const byId = new Map(ms.map(x => [x.id, x]));
+    const lost = c.legs.some(l => { const x = byId.get(l.market_id); return x?.status === 'settled' && x.outcome !== l.side; });
+    const won = !lost && c.legs.every(l => { const x = byId.get(l.market_id); return x?.status === 'settled' && x.outcome === l.side; });
+    if (!lost && !won) continue;
+    const pool = 100 * c.qty;
+    if (won) await moveBalance(client, c.user_id, pool); else await moveBalance(client, c.maker_id, pool);
+    await client.query(`UPDATE combos SET status=$2, payout=$3, closed_at=NOW() WHERE id=$1`, [c.id, won ? 'won' : 'lost', won ? pool : 0]);
+    await notify(client, c.user_id, won ? `Seu combo #${c.id} acertou todas as pernas! Você recebeu ${(pool / 100).toFixed(2)} Fichas.`
+      : `Seu combo #${c.id} não acertou todas as pernas.`, '#/carteira');
+    n++;
+  }
+  return n;
 }
 
 // Livro agregado por preço
@@ -338,11 +475,12 @@ async function quote(db, { userId, marketId, side, price, qty, type }) {
   for (const mk of makers) {
     if (left <= 0) break;
     const q = Math.min(left, mk.remaining), tp = 100 - mk.price;
-    cost += q * tp; fees += fee(m.taker_fee_rate, q, tp); filled += q; left -= q;
+    cost += q * tp; fees += feeExact(m.taker_fee_rate, q, tp); filled += q; left -= q;
   }
+  fees = Math.ceil(fees - 1e-9);
   const resting = type === 'limit' ? left : 0;
   return { filled, avgPrice: filled ? cost / filled : 0, cost, fees, resting, restingCollateral: resting * price,
     total: cost + fees + resting * price, payoutIfWin: (filled + resting) * 100 };
 }
 
-module.exports = { scalarYesPayout, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };
+module.exports = { settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };

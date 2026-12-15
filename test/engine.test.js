@@ -85,8 +85,8 @@ test('saldo insuficiente é recusado', async () => {
   assert.equal(r.status, 400); assert.match(r.error, /Saldo insuficiente/);
 });
 
-test('limite de posição', async () => {
-  const r = await C('/orders', 'POST', { marketId: M, side: 'YES', action: 'BUY', type: 'limit', price: 1, qty: 30000 });
+test('limite de posição = perda máxima de 25.000 Fichas (regra da Kalshi)', async () => {
+  const r = await C('/orders', 'POST', { marketId: M, side: 'YES', action: 'BUY', type: 'limit', price: 3, qty: 900000 });
   assert.equal(r.status, 400); assert.match(r.error, /Limite de posição/);
 });
 
@@ -220,4 +220,172 @@ test('recuperação de senha pelo link do admin', async () => {
   const email = users[0].email;
   assert.equal((await client()('/login', 'POST', { email, password: 'novaSenha1' })).ok, true);
   assert.equal((await client()('/password/forgot', 'POST', { email: 'naoexiste@x.com' })).ok, true); // não revela
+});
+
+
+// ---------- v3.0: regras completas da Kalshi ----------
+const findMarket = async (pred) => (await A('/events'))._data.flatMap(e => e.markets.map(m => ({ ...m, ev: e }))).find(pred);
+const freshMarket = async (title) => {
+  const r = await A('/admin/events', 'POST', { title, category: 'Economia', close_at: new Date(Date.now() + 864e5).toISOString(), initial_price: 50 });
+  return (await A(`/events/${r.id}`))._data.markets[0].id;
+};
+
+test('tudo ou nada (FOK): recusa se não houver contratos suficientes e não altera nada', async () => {
+  const id = await freshMarket('Teste FOK do mercado 1?');
+  await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 40, qty: 5 });
+  const c0 = await bal(C);
+  const r = await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'limit', price: 60, qty: 10, tif: 'fok' });
+  assert.equal(r.status, 400); assert.match(r.error, /Tudo ou nada/);
+  assert.equal(await bal(C), c0);
+  const ok = await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'limit', price: 60, qty: 5, tif: 'fok' });
+  assert.equal(ok.filled, 5); assert.equal(ok.status, 'filled');
+});
+
+test('imediata ou cancela (IOC): executa o possível e cancela o resto, sem ficar no livro', async () => {
+  const id = await freshMarket('Teste IOC do mercado 2?');
+  await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 45, qty: 3 });
+  const r = await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'limit', price: 60, qty: 10, tif: 'ioc' });
+  assert.equal(r.filled, 3); assert.equal(r.resting, 0); assert.equal(r.status, 'cancelled'); assert.equal(r.cancelReason, 'ioc');
+  assert.deepEqual((await C(`/markets/${id}/book`)).no, []);
+});
+
+test('só maker (post_only): recusada se fosse executar na hora', async () => {
+  const id = await freshMarket('Teste post only mercado 3?');
+  await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 45, qty: 3 });
+  const bad = await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'limit', price: 60, qty: 1, post_only: true });
+  assert.equal(bad.status, 400); assert.match(bad.error, /só maker/);
+  const ok = await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'limit', price: 50, qty: 1, post_only: true });
+  assert.equal(ok.status, 'open');
+});
+
+test('custo máximo (buy_max_cost): vira tudo ou nada e respeita o teto com taxa', async () => {
+  const id = await freshMarket('Teste custo maximo mercado 4?');
+  await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 50, qty: 10 });
+  // 10 a 50¢ = 500 + taxa ceil(0,07×10×0,25×100)=18 → 518
+  assert.equal((await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'market', qty: 10, max_cost: 517 })).status, 400);
+  const ok = await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'market', qty: 10, max_cost: 518 });
+  assert.equal(ok.filled, 10); assert.equal(ok.cost + ok.fees, 518);
+});
+
+test('só reduzir (reduce_only): exige IOC e só reduz posição existente', async () => {
+  const id = await freshMarket('Teste reduce only mercado 5?');
+  assert.equal((await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'limit', price: 50, qty: 1, reduce_only: true })).status, 400);
+  const r = await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'market', qty: 1, reduce_only: true });
+  assert.equal(r.status, 400); assert.match(r.error, /reduzir/);
+});
+
+test('client_order_id não pode repetir', async () => {
+  const id = await freshMarket('Teste client id mercado 6?');
+  const a = await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 10, qty: 1, client_order_id: 'abc-1' });
+  assert.equal(a.clientOrderId, 'abc-1');
+  assert.equal((await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 10, qty: 1, client_order_id: 'abc-1' })).status, 409);
+});
+
+test('proteção contra autonegociação: taker_at_cross cancela quem chegou; maker cancela a ordem do livro', async () => {
+  const id = await freshMarket('Teste autonegociacao mercado 7?');
+  const rest = await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 40, qty: 5 });
+  const t = await B('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'limit', price: 60, qty: 5 });
+  assert.equal(t.filled, 0); assert.equal(t.status, 'cancelled'); assert.equal(t.cancelReason, 'self_trade');
+  assert.deepEqual((await B(`/markets/${id}/book`)).yes, [{ price: 40, qty: 5 }]);
+  const t2 = await B('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'limit', price: 60, qty: 5, stp: 'maker' });
+  assert.equal(t2.status, 'open');
+  const book = await B(`/markets/${id}/book`);
+  assert.deepEqual(book.yes, []); assert.deepEqual(book.no, [{ price: 60, qty: 5 }]);
+  const cancelled = (await B('/orders?status=cancelled'))._data.find(o => o.id === rest.orderId);
+  assert.equal(cancelled.cancel_reason, 'self_trade');
+});
+
+test('alterar ordem: diminuir mantém a fila; mudar preço cria nova ordem', async () => {
+  const id = await freshMarket('Teste alterar ordem mercado 8?');
+  const o = await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 30, qty: 10 });
+  const b0 = await bal(B);
+  const d = await B(`/orders/${o.orderId}/amend`, 'POST', { qty: 4 });
+  assert.equal(d.kept, true); assert.equal(d.orderId, o.orderId);
+  assert.equal(await bal(B), b0 + 6 * 30);
+  const n = await B(`/orders/${o.orderId}/amend`, 'POST', { price: 35 });
+  assert.equal(n.kept, false); assert.notEqual(n.orderId, o.orderId);
+  assert.deepEqual((await B(`/markets/${id}/book`)).yes, [{ price: 35, qty: 4 }]);
+  assert.equal(await bal(B), b0 + 6 * 30 + 4 * 30 - 4 * 35);
+});
+
+test('vencimento (expiration): ordem vencida não executa', async () => {
+  const id = await freshMarket('Teste vencimento mercado 9?');
+  assert.equal((await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 40, qty: 2, tif: 'ioc',
+    expires_at: new Date(Date.now() + 60000).toISOString() })).status, 400);
+  const b0 = await bal(B);
+  await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 40, qty: 2, expires_at: new Date(Date.now() + 1500).toISOString() });
+  await new Promise(r => setTimeout(r, 2000));
+  const r = await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'limit', price: 60, qty: 2 });
+  assert.equal(r.filled, 0);
+  assert.equal(await bal(B), b0); // garantia devolvida
+});
+
+test('taxa arredondada por ordem, somando todas as execuções', async () => {
+  const r = await A('/admin/events', 'POST', { title: 'Teste taxa maker acumulada?', category: 'Economia', close_at: new Date(Date.now() + 864e5).toISOString(),
+    initial_price: 50, maker_fee_rate: 0.0175 });
+  const id = (await A(`/events/${r.id}`))._data.markets[0].id;
+  const maker = await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 50, qty: 10 });
+  for (let i = 0; i < 10; i++) await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'market', qty: 1 });
+  const o = (await B('/orders?status=filled'))._data.find(x => x.id === maker.orderId);
+  // 10 × 0,4375¢ = 4,375¢ → 5¢ no total (e não 10 × 1¢)
+  assert.equal(Number(o.fee_charged), 5);
+});
+
+test('pausa: só cancela ordens marcadas "cancelar ao pausar"; negociação fica bloqueada', async () => {
+  const id = await freshMarket('Teste pausa mercado 10?');
+  const keep = await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 20, qty: 1 });
+  const drop = await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 21, qty: 1, cancel_on_pause: true });
+  await A(`/admin/markets/${id}/pause`, 'POST', { paused: true });
+  const open = (await B('/orders?status=open'))._data.map(o => o.id);
+  assert.ok(open.includes(keep.orderId)); assert.ok(!open.includes(drop.orderId));
+  assert.equal((await C('/orders', 'POST', { marketId: id, side: 'NO', action: 'BUY', type: 'market', qty: 1 })).status, 400);
+  await A(`/admin/markets/${id}/pause`, 'POST', { paused: false });
+});
+
+test('combos: cotação, aceite, acerto de todas as pernas paga 100¢ por contrato', async () => {
+  const l1 = await freshMarket('Combo perna um teste?'), l2 = await freshMarket('Combo perna dois teste?');
+  const q = await B('/combos/quote', 'POST', { qty: 10, legs: [{ marketId: l1, side: 'YES' }, { marketId: l2, side: 'NO' }] });
+  assert.ok(q.price >= 26 && q.price <= 30, 'preço perto de 25¢ + margem: ' + q.price);
+  const b0 = await bal(B);
+  const acc = await B('/combos/accept', 'POST', { quoteId: q.quoteId });
+  assert.equal(acc.ok, true);
+  assert.equal(await bal(B), b0 - q.cost);
+  assert.equal((await B('/combos/accept', 'POST', { quoteId: q.quoteId })).status, 400); // cotação de uso único
+  await A(`/admin/markets/${l1}/settle`, 'POST', { outcome: 'YES' });
+  assert.equal((await B('/combos'))._data[0].status, 'open');
+  await A(`/admin/markets/${l2}/settle`, 'POST', { outcome: 'NO' });
+  const c = (await B('/combos'))._data.find(x => x.id === acc.comboId);
+  assert.equal(c.status, 'won'); assert.equal(await bal(B), b0 - q.cost + 1000);
+});
+
+test('combos: uma perna errada perde o combo; venda de volta ao formador', async () => {
+  const l1 = await freshMarket('Combo perde perna um?'), l2 = await freshMarket('Combo perde perna dois?');
+  const q = await C('/combos/quote', 'POST', { qty: 5, legs: [{ marketId: l1, side: 'YES' }, { marketId: l2, side: 'YES' }] });
+  const acc = await C('/combos/accept', 'POST', { quoteId: q.quoteId });
+  await A(`/admin/markets/${l1}/settle`, 'POST', { outcome: 'NO' });
+  assert.equal((await C('/combos'))._data.find(x => x.id === acc.comboId).status, 'lost');
+  const l3 = await freshMarket('Combo venda perna um?'), l4 = await freshMarket('Combo venda perna dois?');
+  const q2 = await C('/combos/quote', 'POST', { qty: 5, legs: [{ marketId: l3, side: 'YES' }, { marketId: l4, side: 'YES' }] });
+  const a2 = await C('/combos/accept', 'POST', { quoteId: q2.quoteId });
+  const sq = await C(`/combos/${a2.comboId}/sell-quote`, 'POST');
+  assert.ok(sq.price < q2.price);
+  const c0 = await bal(C);
+  const sold = await C('/combos/accept', 'POST', { quoteId: sq.quoteId });
+  assert.equal(await bal(C), c0 + sq.receive);
+  assert.equal((await C('/combos'))._data.find(x => x.id === sold.comboId).status, 'sold');
+  // pernas repetidas do mesmo evento são recusadas
+  assert.equal((await C('/combos/quote', 'POST', { qty: 1, legs: [{ marketId: l3, side: 'YES' }, { marketId: l3, side: 'NO' }] })).status, 400);
+});
+
+test('rendimento (APY): acumula por dia e paga no fim do mês, fora do lucro do ranking', async () => {
+  const b0 = await bal(B);
+  const r = await A('/admin/interest/run', 'POST', { day: '2026-11-30' });
+  assert.equal(r.day, '2026-11-30');
+  const pf = await B('/portfolio');
+  assert.ok(pf.interest_total > 0, 'recebeu rendimento');
+  assert.equal(await bal(B), b0 + pf.interest_total);
+  assert.equal(pf.pnl, pf.total - 100000 - pf.bonus - pf.interest_total);
+  const again = await A('/admin/interest/run', 'POST', { day: '2026-11-30' });
+  assert.equal(again.users, 0); // não acumula duas vezes o mesmo dia
+  assert.equal((await B('/portfolio')).interest_total, pf.interest_total);
 });

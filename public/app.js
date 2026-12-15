@@ -15,6 +15,25 @@ const cls = n => n >= 0 ? 'pos' : 'neg';
 const isScalar = m => m.kind === 'scalar';
 const implied = m => m.floor_value + (m.chance / 100) * (m.cap_value - m.floor_value);
 const fmtVal = (m, v) => nf(v, Math.abs(m.cap_value - m.floor_value) >= 100 ? 0 : 2) + (m.unit || '');
+// Combo (cesta de pernas montada pelo usuário)
+let comboSlip = (() => { try { return JSON.parse(localStorage.getItem('comboSlip') || '[]'); } catch { return []; } })();
+function saveSlip() { try { localStorage.setItem('comboSlip', JSON.stringify(comboSlip)); } catch {} renderSlipBar(); }
+function renderSlipBar() {
+  let bar = $('#slipBar');
+  if (!bar) { bar = document.createElement('a'); bar.id = 'slipBar'; bar.href = '#/combo'; bar.className = 'slipbar'; document.body.appendChild(bar); }
+  bar.hidden = !comboSlip.length;
+  bar.innerHTML = `🧩 Combo com ${comboSlip.length} perna${comboSlip.length === 1 ? '' : 's'} →`;
+}
+function addLeg(leg) {
+  const i = comboSlip.findIndex(l => l.event_id === leg.event_id);
+  if (i >= 0) comboSlip.splice(i, 1, leg); else comboSlip.push(leg);
+  if (comboSlip.length > 10) { comboSlip.pop(); toast('Máximo de 10 pernas.'); }
+  saveSlip(); toast(`Adicionado ao combo: ${leg.side === 'YES' ? 'Sim' : 'Não'} em "${leg.title}".`);
+}
+const TIF_LBL = { gtc: 'Até cancelar', ioc: 'Imediata ou cancela', fok: 'Tudo ou nada' };
+const REASON_LBL = { user: 'cancelada por você', expired: 'venceu', self_trade: 'autonegociação', ioc: 'resto cancelado (imediata)', fok: 'tudo ou nada',
+  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração' };
+
 async function toggleWatch(eventId, on) {
   if (!me) { location.hash = '#/entrar'; return; }
   await api('/watchlist/' + eventId, { method: on ? 'POST' : 'DELETE' });
@@ -214,7 +233,8 @@ async function pageEvent(id) {
 }
 
 async function pageMarket(id, params) {
-  const state = { tab: 'BUY', side: params.get('lado') === 'NO' ? 'NO' : 'YES', type: 'limit', price: null, qty: 10, period: 'Tudo', bookView: 'table' };
+  const state = { tab: 'BUY', side: params.get('lado') === 'NO' ? 'NO' : 'YES', type: 'limit', price: null, qty: 10, period: 'Tudo', bookView: 'table',
+    tif: 'gtc', expires: '', postOnly: false, cancelOnPause: false, maxCost: '', stp: 'taker_at_cross', adv: false };
   let d = await api('/markets/' + id);
   if (state.price == null) state.price = state.side === 'YES' ? (d.market.ask ?? d.market.chance) : (d.market.bid != null ? 100 - d.market.bid : 100 - d.market.chance);
   const multi = d.siblings.length > 1;
@@ -292,7 +312,7 @@ async function pageMarket(id, params) {
       <div class="kv"><span>Encerramento</span><b>${new Date(m.close_at).toLocaleString('pt-BR')}</b></div>
       <div class="kv"><span>Pagamento</span><b>${isScalar(m) ? `Proporcional: Sim recebe de 0¢ (${fmtVal(m, m.floor_value)}) a 100¢ (${fmtVal(m, m.cap_value)}); Não recebe o restante` : '100¢ (1 Ficha) por contrato vencedor'}</b></div>
       <div class="kv"><span>Taxa taker / maker</span><b>${nf(m.taker_fee_rate * 100, 2)}% / ${nf(m.maker_fee_rate * 100, 2)}% × C × P × (1−P)</b></div>
-      <div class="kv"><span>Limite de posição</span><b>${nf(m.position_limit, 0)} contratos</b></div>
+      <div class="kv"><span>Limite de posição</span><b>perda máxima de ${F(m.max_loss_limit)} Fichas por pessoa</b></div>
       ${m.recurrence !== 'none' ? `<div class="kv"><span>Recorrência</span><b>${m.recurrence === 'daily' ? 'Diária' : 'Semanal'}</b></div>` : ''}`;
   }
 
@@ -306,11 +326,27 @@ async function pageMarket(id, params) {
   function renderMyOrders() {
     $('#myOrdersBox').hidden = !d.orders.length;
     $('#myOrders').innerHTML = `<div class="table-wrap"><table><thead><tr><th>Ordem</th><th class="num">Preço</th><th class="num">Restante</th><th></th></tr></thead><tbody>
-      ${d.orders.map(o => `<tr><td>Comprar <b class="${o.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(o.side)}</b></td><td class="num">${o.price}¢</td>
-        <td class="num">${nf(o.remaining, 0)} / ${nf(o.qty, 0)}</td><td class="num"><button class="btn btn-ghost btn-sm" data-cancel="${o.id}">Cancelar</button></td></tr>`).join('')}
+      ${d.orders.map(o => `<tr data-row="${o.id}"><td>Comprar <b class="${o.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(o.side)}</b>
+          <div class="small muted">${TIF_LBL[o.tif] || ''}${o.post_only ? ' · só maker' : ''}${o.expires_at ? ' · vence ' + fmtDT(o.expires_at) : ''}${o.client_order_id ? ' · id ' + esc(o.client_order_id) : ''}</div></td>
+        <td class="num">${o.price}¢</td><td class="num">${nf(o.remaining, 0)} / ${nf(o.qty, 0)}</td>
+        <td class="num nowrap"><button class="btn btn-ghost btn-sm" data-edit="${o.id}" data-p="${o.price}" data-q="${o.remaining}">Editar</button>
+          <button class="btn btn-ghost btn-sm" data-cancel="${o.id}">Cancelar</button></td></tr>`).join('')}
       </tbody></table></div><p class="small muted">"Vender Sim" aparece aqui como "Comprar Não" pelo preço complementar (100¢ − preço), como na Kalshi.</p>`;
     $$('[data-cancel]').forEach(b => b.onclick = async () => {
       try { await api('/orders/' + b.dataset.cancel, { method: 'DELETE' }); toast('Ordem cancelada. Garantia devolvida.'); await reload(); } catch (e) { toast(e.message); }
+    });
+    $$('[data-edit]').forEach(b => b.onclick = () => {
+      const row = $(`[data-row="${b.dataset.edit}"]`);
+      row.innerHTML = `<td colspan="4"><div class="editrow">Preço <input type="number" min="1" max="99" value="${b.dataset.p}" class="ep">¢
+        Contratos <input type="number" min="1" value="${b.dataset.q}" class="eq">
+        <button class="btn btn-primary btn-sm es">Salvar</button><button class="btn btn-ghost btn-sm ex">Voltar</button>
+        <div class="small muted">Diminuir a quantidade no mesmo preço mantém seu lugar na fila. Mudar o preço ou aumentar cria uma ordem nova (vai para o fim da fila).</div></div></td>`;
+      row.querySelector('.ex').onclick = () => renderMyOrders();
+      row.querySelector('.es').onclick = async () => {
+        try { const r = await api(`/orders/${b.dataset.edit}/amend`, { method: 'POST', body: { price: +row.querySelector('.ep').value, qty: +row.querySelector('.eq').value } });
+          toast(r.kept ? 'Ordem alterada (mesmo lugar na fila).' : 'Ordem substituída por uma nova.'); await refreshMe(); await reload(); }
+        catch (e) { toast(e.message); }
+      };
     });
   }
 
@@ -352,8 +388,22 @@ async function pageMarket(id, params) {
         <input id="price" type="number" min="1" max="99" step="1" value="${state.price}" inputmode="numeric">` : ''}
       <label for="qty">Contratos${sell ? ` (você tem ${nf(held(state.side), 0)})` : ''}</label>
       <input id="qty" type="number" min="1" step="1" value="${sell ? Math.min(state.qty, held(state.side)) || held(state.side) : state.qty}" inputmode="numeric">
+      <details class="adv" ${state.adv ? 'open' : ''}><summary>Opções avançadas</summary>
+        ${state.type === 'limit' ? `<label for="tif">Validade</label><select id="tif">
+          <option value="gtc" ${state.tif === 'gtc' ? 'selected' : ''}>Até cancelar (fica no livro)</option>
+          <option value="ioc" ${state.tif === 'ioc' ? 'selected' : ''}>Imediata ou cancela (executa o possível)</option>
+          <option value="fok" ${state.tif === 'fok' ? 'selected' : ''}>Tudo ou nada (executa inteira ou nada)</option></select>
+        ${state.tif === 'gtc' ? `<label for="exp">Vence em (opcional)</label><input id="exp" type="datetime-local" value="${state.expires}">
+          <label class="check"><input type="checkbox" id="po" ${state.postOnly ? 'checked' : ''}> Só maker (recusa se fosse executar na hora)</label>` : ''}` : ''}
+        ${!sell ? `<label for="mc">Custo máximo com taxa (Fichas, opcional — vira "tudo ou nada")</label><input id="mc" type="number" min="0.01" step="0.01" value="${state.maxCost}">` : ''}
+        <label for="stp">Se cruzar com uma ordem sua</label><select id="stp">
+          <option value="taker_at_cross" ${state.stp === 'taker_at_cross' ? 'selected' : ''}>Cancelar esta ordem nova</option>
+          <option value="maker" ${state.stp === 'maker' ? 'selected' : ''}>Cancelar a minha ordem antiga</option></select>
+        <label class="check"><input type="checkbox" id="cop" ${state.cancelOnPause ? 'checked' : ''}> Cancelar se o mercado for pausado</label>
+      </details>
       <div class="summary" id="summary"></div>
       <button class="btn btn-block ${state.side === 'YES' ? 'btn-yes' : 'btn-no'}" id="go">${sell ? 'Vender' : 'Comprar'} ${sideLbl(state.side)}</button>
+      ${!isScalar(m) && !sell ? `<button class="btn btn-ghost btn-block" id="toCombo">🧩 Adicionar ${sideLbl(state.side)} ao combo</button>` : ''}
       <div class="err" id="err"></div>
       <div class="note">${isScalar(m) ? 'Escalar: Sim + Não sempre somam 100¢ na liquidação.' : 'Contrato vencedor paga 100¢.'} Disponível: ${F(me.balance)} Fichas.</div>
       ${posHtml}`;
@@ -364,6 +414,15 @@ async function pageMarket(id, params) {
     if ($('#price')) $('#price').oninput = () => { state.price = +$('#price').value; upd(); };
     $('#qty').oninput = () => { state.qty = +$('#qty').value; upd(); };
     $('#go').onclick = submit;
+    const adv = $('.adv', panel); adv.ontoggle = () => { state.adv = adv.open; };
+    if ($('#tif')) $('#tif').onchange = () => { state.tif = $('#tif').value; renderPanel(); };
+    if ($('#exp')) $('#exp').onchange = () => { state.expires = $('#exp').value; };
+    if ($('#po')) $('#po').onchange = () => { state.postOnly = $('#po').checked; };
+    if ($('#mc')) $('#mc').oninput = () => { state.maxCost = $('#mc').value; };
+    $('#stp').onchange = () => { state.stp = $('#stp').value; };
+    $('#cop').onchange = () => { state.cancelOnPause = $('#cop').checked; };
+    if ($('#toCombo')) $('#toCombo').onclick = () => addLeg({ market_id: id, event_id: d.event.id, side: state.side,
+      title: multi ? `${d.event.title} — ${m.title}` : m.title });
     updateQuote();
   }
 
@@ -395,12 +454,17 @@ async function pageMarket(id, params) {
 
   async function submit() {
     const btn = $('#go'); btn.disabled = true; $('#err').textContent = '';
-    const body = { marketId: id, side: state.side, action: state.tab, type: state.type, qty: +$('#qty').value };
-    if (state.type === 'limit') body.price = +$('#price').value;
+    const body = { marketId: id, side: state.side, action: state.tab, type: state.type, qty: +$('#qty').value,
+      stp: state.stp, cancel_on_pause: state.cancelOnPause };
+    if (state.type === 'limit') { body.price = +$('#price').value; body.tif = state.tif;
+      if (state.tif === 'gtc' && state.expires) body.expires_at = new Date(state.expires).toISOString();
+      if (state.tif === 'gtc' && state.postOnly) body.post_only = true; }
+    if (state.tab === 'BUY' && state.maxCost) body.max_cost = Math.round(Number(state.maxCost) * 100);
     try {
       const r = await api('/orders', { method: 'POST', body });
       const msg = r.filled ? `Executado: ${nf(r.filled, 0)} contrato(s).` : '';
-      toast(`${msg}${r.resting ? ` ${nf(r.resting, 0)} no livro aguardando.` : ''}`.trim() || 'Ordem enviada.');
+      const why = r.cancelReason && r.status === 'cancelled' ? ` Resto cancelado: ${REASON_LBL[r.cancelReason] || r.cancelReason}.` : '';
+      toast(`${msg}${r.resting ? ` ${nf(r.resting, 0)} no livro aguardando.` : ''}${why}`.trim() || 'Ordem enviada.');
       await refreshMe(); await reload();
     } catch (e) { $('#err').textContent = e.message; btn.disabled = false; }
   }
@@ -436,13 +500,22 @@ async function pagePortfolio() {
         <div class="card stat"><div class="lbl">Patrimônio total</div><div class="val">${F(p.total)}</div></div>
         <div class="card stat"><div class="lbl">Lucro / prejuízo</div><div class="val ${cls(p.pnl)}">${SF(p.pnl)}</div></div>
         <div class="card stat"><div class="lbl">Taxas pagas</div><div class="val">${F(p.fees)}</div></div>
+        <div class="card stat"><div class="lbl">Rendimento recebido</div><div class="val">${F(p.interest_total)}</div></div>
+        <div class="card stat"><div class="lbl">Rendimento do mês (a receber)</div><div class="val">${F(p.interest_accrued)}</div></div>
       </div>
+      <p class="small muted">Rendimento de ${nf(p.interest_apy * 100, 2)}% ao ano sobre saldo + garantias + posições, calculado todo dia e pago no último dia do mês (saldo médio mínimo de 250 Fichas). Bônus e rendimento não contam como lucro.</p>
       <div class="card"><h2>Posições</h2>${p.positions.length ? `<div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Lado</th><th class="num">Contratos</th>
         <th class="num">Custo médio</th><th class="num">Preço atual</th><th class="num">Valor</th><th class="num">L/P</th><th class="num">Se acertar</th></tr></thead><tbody>
         ${p.positions.map(x => `<tr><td><a href="#/mercado/${x.market_id}" class="link">${esc(x.event_title)}${x.title !== x.event_title ? ' — ' + esc(x.title) : ''}</a></td>
           <td><b class="${x.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(x.side)}</b></td><td class="num">${nf(x.qty, 0)}</td><td class="num">${nf(x.avg, 1)}¢</td>
           <td class="num">${x.price}¢</td><td class="num">${F(x.value)}</td><td class="num ${cls(x.pnl)}">${SF(x.pnl)}</td><td class="num">${F(x.payout)}</td></tr>`).join('')}
         </tbody></table></div>` : '<div class="empty">Nenhuma posição aberta. <a href="#/" class="link">Veja os mercados</a>.</div>'}</div>
+      <div class="card section"><h2>Combos</h2>${p.combos.length ? `<div class="table-wrap"><table><thead><tr><th>Combo</th><th>Pernas</th><th class="num">Contratos</th><th class="num">Pago</th><th class="num">Valor agora</th><th>Situação</th><th></th></tr></thead><tbody>
+        ${p.combos.map(c => `<tr><td>#${c.id}</td><td>${c.legs.map(l => `<div class="small"><b class="${l.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(l.side)}</b> ${esc(l.title)}${l.status === 'settled' ? (l.outcome === l.side ? ' ✔' : ' ✘') : ''}</div>`).join('')}</td>
+          <td class="num">${nf(c.qty, 0)}</td><td class="num">${c.price}¢</td><td class="num">${c.status === 'open' ? `${F(c.value)} (${nf(c.fair, 1)}%)` : '—'}</td>
+          <td>${{ open: 'Aberto', won: '<b class="pos">Acertou</b>', lost: '<span class="neg">Errou</span>', sold: 'Vendido' }[c.status]}${c.status !== 'open' && c.payout ? ' · ' + F(c.payout) : ''}</td>
+          <td class="num">${c.status === 'open' ? `<button class="btn btn-ghost btn-sm" data-sellcombo="${c.id}">Vender</button>` : ''}</td></tr>`).join('')}
+        </tbody></table></div>` : '<div class="muted">Nenhum combo. Em qualquer mercado, use "Adicionar ao combo".</div>'}</div>
       <div class="card section"><h2>Ordens abertas</h2>${orders.length ? `<div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Ordem</th><th class="num">Preço</th><th class="num">Restante</th><th></th></tr></thead><tbody>
         ${orders.map(o => `<tr><td><a href="#/mercado/${o.market_id}" class="link">${esc(o.event_title)}${o.title !== o.event_title ? ' — ' + esc(o.title) : ''}</a></td>
           <td>Comprar <b class="${o.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(o.side)}</b></td><td class="num">${o.price}¢</td><td class="num">${nf(o.remaining, 0)}/${nf(o.qty, 0)}</td>
@@ -462,6 +535,14 @@ async function pagePortfolio() {
         <button class="btn btn-primary" id="mkKey" style="margin-top:10px">Gerar nova chave</button>
       </div>`;
     $$('[data-cancel]').forEach(b => b.onclick = async () => { try { await api('/orders/' + b.dataset.cancel, { method: 'DELETE' }); toast('Ordem cancelada.'); await refreshMe(); render(); } catch (e) { toast(e.message); } });
+    $$('[data-sellcombo]').forEach(b => b.onclick = async () => {
+      try {
+        const q = await api(`/combos/${b.dataset.sellcombo}/sell-quote`, { method: 'POST' });
+        b.outerHTML = `<button class="btn btn-primary btn-sm" id="cs${b.dataset.sellcombo}">Receber ${F(q.receive)} (${q.price}¢) — confirmar</button>`;
+        const c = $('#cs' + b.dataset.sellcombo); const t = setTimeout(() => render(), 15000);
+        c.onclick = async () => { clearTimeout(t); try { await api('/combos/accept', { method: 'POST', body: { quoteId: q.quoteId } }); toast('Combo vendido.'); await refreshMe(); render(); } catch (e) { toast(e.message); render(); } };
+      } catch (e) { toast(e.message); }
+    });
     $$('[data-delkey]').forEach(b => b.onclick = async () => { await api('/keys/' + b.dataset.delkey, { method: 'DELETE' }); render(); });
     $('#mkKey').onclick = async () => {
       try { const { key } = await api('/keys', { method: 'POST' }); await render();
@@ -516,6 +597,49 @@ function pageAuth() {
       catch (err) { $('#authErr').textContent = err.message; }
     };
   }
+  render();
+}
+
+function pageCombo() {
+  current = { kind: 'combo' };
+  let quote = null, timer = null, qty = 10;
+  const render = () => {
+    clearInterval(timer);
+    app.innerHTML = `<div class="card section"><h1>🧩 Combo</h1>
+      <p class="sub">Junte de 2 a 10 previsões de eventos diferentes num contrato só. Ele paga <b>100¢ por contrato se TODAS as pernas acertarem</b> e 0 se qualquer uma errar. O preço é cotado pelo formador de mercado e vale por 15 segundos, como na Kalshi.</p>
+      ${comboSlip.length ? `<div class="legs">${comboSlip.map((l, i) => `<div class="leg"><b class="${l.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(l.side)}</b> <a href="#/mercado/${l.market_id}" class="link">${esc(l.title)}</a>
+        <button class="btn btn-ghost btn-sm" data-rm="${i}">Remover</button></div>`).join('')}</div>` : '<div class="empty">Nenhuma perna ainda. Abra um mercado e toque em "Adicionar ao combo".</div>'}
+      ${comboSlip.length ? `<label for="cq">Contratos</label><input id="cq" type="number" min="1" value="${qty}">
+        <div id="cquote" class="summary"></div>
+        <button class="btn btn-primary btn-block" id="askq" ${comboSlip.length < 2 ? 'disabled' : ''}>${comboSlip.length < 2 ? 'Adicione pelo menos 2 pernas' : 'Pedir cotação'}</button>
+        <button class="btn btn-ghost btn-block" id="clr">Limpar combo</button>` : ''}
+      ${me ? '' : '<p class="sub"><a href="#/entrar" class="link">Entre</a> para negociar combos.</p>'}</div>`;
+    $$('[data-rm]').forEach(b => b.onclick = () => { comboSlip.splice(+b.dataset.rm, 1); saveSlip(); quote = null; render(); });
+    if ($('#clr')) $('#clr').onclick = () => { comboSlip = []; saveSlip(); render(); };
+    if ($('#cq')) $('#cq').oninput = () => { qty = +$('#cq').value; quote = null; $('#cquote').innerHTML = ''; $('#askq').textContent = 'Pedir cotação'; };
+    if ($('#askq')) $('#askq').onclick = async () => {
+      if (!me) { location.hash = '#/entrar'; return; }
+      if (quote) {
+        try { await api('/combos/accept', { method: 'POST', body: { quoteId: quote.quoteId } }); toast('Combo comprado! Acompanhe na Carteira.');
+          comboSlip = []; saveSlip(); await refreshMe(); location.hash = '#/carteira'; }
+        catch (e) { toast(e.message); quote = null; render(); }
+        return;
+      }
+      try {
+        quote = await api('/combos/quote', { method: 'POST', body: { qty, legs: comboSlip.map(l => ({ marketId: l.market_id, side: l.side })) } });
+        const end = new Date(quote.expires_at).getTime();
+        const paint = () => {
+          const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+          $('#cquote').innerHTML = `<div><span>Chance de todas acertarem (mercado)</span><b>${nf(quote.fair, 1)}%</b></div>
+            <div><span>Preço cotado</span><b>${quote.price}¢ por contrato</b></div><div><span>Taxa</span><b>${F(quote.fee)} Fichas</b></div>
+            <div><span>Custo total</span><b>${F(quote.cost)} Fichas</b></div><div><span>Recebe se acertar tudo</span><b class="pos">${F(quote.payout)} Fichas</b></div>`;
+          $('#askq').textContent = left ? `Aceitar cotação (${left}s)` : 'Pedir nova cotação';
+          if (!left) { quote = null; clearInterval(timer); }
+        };
+        paint(); timer = setInterval(() => { if (!$('#cquote')) return clearInterval(timer); paint(); }, 500);
+      } catch (e) { toast(e.message); }
+    };
+  };
   render();
 }
 
@@ -591,7 +715,7 @@ async function pageAdmin() {
             <div><label for="rec">Recorrência</label><select id="rec"><option value="none">Nenhuma</option><option value="daily">Diária</option><option value="weekly">Semanal</option></select></div>
             <div><label for="tf">Taxa taker (%)</label><input id="tf" type="number" step="0.25" min="0" max="20" value="7"></div>
             <div><label for="mf">Taxa maker (%)</label><input id="mf" type="number" step="0.25" min="0" max="20" value="0"></div>
-            <div><label for="pl">Limite de posição (contratos)</label><input id="pl" type="number" min="1" value="25000"></div>
+            <div><label for="pl">Limite de posição: perda máxima por pessoa (Fichas)</label><input id="pl" type="number" min="1" value="25000"></div>
           </div>
           <div id="binFields"><label>Resultados <span class="muted">(deixe só 1 linha para uma pergunta Sim/Não; várias linhas = vários resultados ou faixas)</span></label>
           <div id="outs"></div>
@@ -650,7 +774,7 @@ async function pageAdmin() {
         const r = await api('/admin/events', { method: 'POST', body: {
           title: $('#t').value, category: $('#c').value, close_at: new Date($('#d').value).toISOString(),
           source: $('#src').value, recurrence: $('#rec').value, taker_fee_rate: +$('#tf').value / 100, maker_fee_rate: +$('#mf').value / 100,
-          position_limit: +$('#pl').value, mutually_exclusive: $('#mx').checked, description: $('#desc').value, rules: $('#r').value,
+          max_loss_limit: +$('#pl').value, mutually_exclusive: $('#mx').checked, description: $('#desc').value, rules: $('#r').value,
           outcomes: single ? [] : rows, initial_price: scalar ? +$('#ip').value : (rows[0]?.price || 50),
           kind: scalar ? 'scalar' : 'binary', floor_value: $('#fl').value, cap_value: $('#cp').value, unit: $('#un').value } });
         toast('Evento criado!'); location.hash = '#/evento/' + r.id;
@@ -697,13 +821,27 @@ function pageHelp() {
       <li>Prioridade: melhor preço primeiro; no mesmo preço, a ordem mais antiga.</li>
       <li>Se você tem Sim e compra Não (ou o contrário), os pares se fecham e você recebe 100¢ por par na hora.</li>
       <li>Um <b>formador de mercado</b> automático mantém ofertas dos dois lados para sempre haver com quem negociar.</li></ul>
+    <h2>Tipos e opções de ordem (iguais aos da Kalshi)</h2>
+    <ul><li><b>Validade</b>: "até cancelar" (fica no livro), "imediata ou cancela" (executa o que der e cancela o resto) ou "tudo ou nada" (executa inteira ou nada).</li>
+      <li><b>Vencimento</b>: uma ordem "até cancelar" pode ter hora para vencer sozinha.</li>
+      <li><b>Só maker</b>: a ordem é recusada se fosse executar na hora; só entra no livro.</li>
+      <li><b>Custo máximo</b>: limite de gasto com taxa; a ordem vira "tudo ou nada".</li>
+      <li><b>Só reduzir</b> (API): só diminui uma posição que você já tem.</li>
+      <li><b>Autonegociação</b>: sua ordem nunca executa contra outra sua. Você escolhe se cancela a nova (padrão) ou a antiga.</li>
+      <li><b>Alterar ordem</b>: diminuir a quantidade no mesmo preço mantém o lugar na fila; mudar o preço ou aumentar cria uma ordem nova.</li>
+      <li><b>Cancelar se pausar</b>: se o mercado for pausado, só as ordens marcadas assim são canceladas; as outras esperam a volta.</li></ul>
+    <h2>Combos</h2>
+    <p>Junte de 2 a 10 previsões de eventos diferentes. O combo paga 100¢ por contrato se todas as pernas acertarem e 0 se qualquer uma errar. O formador de mercado cota o preço (vale 15 segundos) e também cota a recompra, se você quiser vender antes.</p>
+    <h2>Rendimento (APY)</h2>
+    <p>Como na Kalshi, seu saldo, suas garantias e suas posições rendem <b>3,5% ao ano</b>. O rendimento é calculado todo dia pelo valor da carteira e pago no último dia do mês, para quem teve saldo médio de pelo menos 250 Fichas. Rendimento não conta como lucro no ranking.</p>
     <h2>Garantia (colateral)</h2>
     <p>Ao colocar uma ordem limitada de compra, o valor máximo (preço × contratos) fica travado como garantia. Ao executar ou cancelar, o que sobrar volta para o seu saldo. Vendas de contratos que você já tem não travam garantia.</p>
     <h2>Taxas (fórmula da Kalshi)</h2>
     <p><code>taxa = arredondar_para_cima(taxa × C × P × (1 − P))</code>, com C = contratos e P = preço em Fichas (0,01 a 0,99).</p>
     <ul><li><b>Taker</b> (executa na hora contra o livro): 7%. Ex.: 100 contratos a 50¢ → 1,75 Ficha.</li>
       <li><b>Maker</b> (sua ordem estava no livro): 0% na maioria dos mercados; alguns podem ter taxa de maker.</li>
-      <li>Ordens que não executam e cancelamentos não pagam taxa.</li></ul>
+      <li>Ordens que não executam e cancelamentos não pagam taxa.</li>
+      <li>O arredondamento é feito <b>por ordem</b>: a taxa exata de todas as execuções da mesma ordem é somada e só o total é arredondado para cima.</li></ul>
     <h2>Eventos, resultados e faixas</h2>
     <p>Um evento pode ter vários resultados (ex.: "Quem será campeão?") ou faixas (ex.: "Dólar entre R$ 5,50 e R$ 5,99"). Cada resultado é um mercado Sim/Não próprio. Em eventos exclusivos, quando um resultado é confirmado como Sim, os outros são liquidados como Não.</p>
     <h2>Contratos escalares</h2>
@@ -711,7 +849,7 @@ function pageHelp() {
     <h2>Bônus diário</h2>
     <p>Todo dia você pode pegar <b>50 Fichas</b> de bônus no botão 🎁 do topo. O bônus não conta como lucro no ranking.</p>
     <h2>Regras e limites</h2>
-    <ul><li><b>Limite de posição</b>: cada mercado define o máximo de contratos por pessoa (padrão 25.000).</li>
+    <ul><li><b>Limite de posição</b>: como na Kalshi, é a <b>perda máxima</b> que cada pessoa pode ter num mercado (padrão 25.000 Fichas), somando posições e garantias de ordens abertas.</li>
       <li>Cada mercado tem <b>regras de resolução</b> e uma <b>fonte oficial</b>. O resultado pode ficar <b>em revisão</b> antes da liquidação.</li>
       <li>A negociação <b>encerra automaticamente</b> no horário; as ordens abertas são canceladas e as garantias devolvidas.</li>
       <li>A administração pode <b>pausar</b> um mercado em caso de problema.</li>
@@ -721,7 +859,13 @@ function pageHelp() {
     <pre>GET    /api/events                       eventos e mercados
 GET    /api/markets/{id}                 mercado, livro, histórico
 GET    /api/markets/{id}/book            livro de ofertas
-POST   /api/orders                       {"marketId","side":"YES|NO","action":"BUY|SELL","type":"limit|market","price","qty"}
+POST   /api/orders                       {"marketId","side":"YES|NO","action":"BUY|SELL","type":"limit|market","price","qty",
+                                          "tif":"gtc|ioc|fok","expires_at","post_only","reduce_only","max_cost",
+                                          "client_order_id","stp":"taker_at_cross|maker","cancel_on_pause"}
+POST   /api/orders/{id}/amend            {"price","qty"}  alterar / diminuir
+POST   /api/combos/quote                 {"qty","legs":[{"marketId","side"}]}  cotação (15 s)
+POST   /api/combos/accept                {"quoteId"}
+POST   /api/combos/{id}/sell-quote       cotação de recompra
 GET    /api/orders?status=open           suas ordens
 DELETE /api/orders/{id}                  cancelar
 GET    /api/portfolio                    saldo, posições, negócios
@@ -750,6 +894,7 @@ async function route() {
     else if (path === '/como-funciona') pageHelp();
     else if (path === '/entrar') pageAuth();
     else if (path === '/esqueci') pageForgot();
+    else if (path === '/combo') pageCombo();
     else if (path === '/redefinir') pageReset(params);
     else if (path === '/admin') await pageAdmin();
     else app.innerHTML = '<div class="empty">Página não encontrada.</div>';
@@ -760,7 +905,7 @@ async function route() {
 window.addEventListener('hashchange', route);
 (async () => {
   try { categories = await api('/categories'); await refreshMe(); } catch {}
-  route(); connectStream();
+  route(); connectStream(); renderSlipBar();
 })();
 
 // App instalável (PWA)

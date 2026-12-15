@@ -11,7 +11,7 @@
 |---|---|
 | **Nome** | Palpita (nome provisório) |
 | **O que é** | Plataforma de mercados de previsão que reproduz a **lógica de negócio da Kalshi** (livro de ofertas, ordens, taxas, eventos, liquidação), com marca e visual próprios |
-| **Versão atual** | **2.1** — livro de ofertas no modelo da Kalshi + contratos escalares, bônus diário, recuperação de senha, favoritos, busca, app instalável |
+| **Versão atual** | **3.0** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
 | **Moeda** | Somente **Fichas virtuais**: não podem ser compradas nem trocadas por dinheiro ou prêmios |
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (privado) |
@@ -43,11 +43,24 @@
 - **Auto-negociação bloqueada:** uma ordem nunca casa com outra do mesmo usuário.
 - Na tela, o livro mostra **"Compras de Sim"** (ordens de Sim) e **"Vendas de Sim"** (ordens de Não convertidas: 100 − preço).
 
-### 2.3 Tipos de ordem
-| Tipo | Como funciona |
-|---|---|
-| **Limitada** | O usuário define o preço máximo (compra) ou mínimo (venda). O que executar na hora executa; o resto fica no livro até executar, ser cancelado ou o mercado fechar. |
-| **A mercado** | Executa na hora contra as melhores ofertas, até a quantidade pedida. O que não encontrar oferta é cancelado. Sem nenhuma oferta, é recusada. |
+### 2.3 Tipos e opções de ordem (mesmos campos da API da Kalshi)
+| Opção | Kalshi (API) | Como funciona no Palpita |
+|---|---|---|
+| **Limitada** | `type: limit` | O usuário define o preço máximo (compra) ou mínimo (venda). |
+| **A mercado** | `type: market` | Executa na hora contra as melhores ofertas e cancela o resto ("imediata ou cancela"). Sem nenhuma oferta, é recusada. |
+| **Até cancelar** | `time_in_force: good_till_canceled` | Padrão da limitada: o que não executar fica no livro. |
+| **Imediata ou cancela** | `immediate_or_cancel` | Executa o possível na hora e cancela o resto; nunca fica no livro. |
+| **Tudo ou nada** | `fill_or_kill` | Executa a ordem inteira na hora ou nada. É simulada antes: se não der, nada muda. |
+| **Vencimento** | `expiration_ts` | Só em "até cancelar": a ordem vence sozinha na hora marcada e a garantia volta. Não combina com "imediata ou cancela". |
+| **Só maker** | `post_only` | Recusada se fosse executar na hora; só entra no livro. |
+| **Só reduzir** | `reduce_only` | Só diminui uma posição existente; exige "imediata ou cancela" (ou a mercado). |
+| **Custo máximo** | `buy_max_cost` | Gasto máximo em centavos, incluindo taxa; a ordem vira "tudo ou nada". |
+| **Id do cliente** | `client_order_id` | Identificador do usuário; não pode repetir (evita ordem duplicada). |
+| **Autonegociação** | `self_trade_prevention_type` | Uma ordem nunca executa contra outra do mesmo usuário. `taker_at_cross` (padrão) cancela a ordem nova; `maker` cancela a antiga do livro e continua. |
+| **Cancelar ao pausar** | `cancel_order_on_pause` | Se o mercado for pausado, só estas ordens são canceladas; as demais esperam a volta. |
+| **Alterar / diminuir** | amend / decrease | Diminuir a quantidade no mesmo preço **mantém a prioridade** na fila. Mudar o preço ou aumentar cria uma ordem nova, que vai para o fim da fila. |
+
+Toda ordem cancelada guarda o motivo: por você, venceu, autonegociação, resto de "imediata", mercado pausado, mercado encerrado, alterada, saldo insuficiente ou administração.
 
 ### 2.4 Colateral (garantia total)
 - Ordem limitada de compra: **preço × contratos** fica travado do saldo até executar ou ser cancelada.
@@ -64,6 +77,7 @@
 taxa = arredondar_para_cima( taxa% × C × P × (1 − P) )
 ```
 C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no centavo.
+- **Arredondamento por ordem (como na Kalshi):** cada ordem acumula a taxa exata de todas as suas execuções, como taker e como maker, e paga o arredondamento para cima **do total**. Ex.: uma ordem maker com taxa de 1,75%, executada 10 vezes de 1 contrato a 50¢, paga 5¢ no total (10 × 0,4375¢ = 4,375¢), e não 10¢.
 - **Taker** (executa na hora contra o livro): **7%** (padrão).
 - **Maker** (ordem que estava no livro): **0%** (padrão). Configurável por mercado, por exemplo 1,75% como em algumas séries da Kalshi.
 - Sem taxa para ordens que não executam e para cancelamentos.
@@ -83,8 +97,9 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 - A negociação é igual à dos outros mercados (livro, ordens, taxas, limites).
 
 ### 2.8 Limites, ciclo de vida e resolução
-- **Limite de posição** por usuário e por mercado (padrão: **25.000 contratos**, configurável). Conta posição + ordens abertas.
-- **Estados do mercado:** `aberto` → `encerrado` → `liquidado`. Também pode estar **pausado** (negociação suspensa, ordens canceladas) ou **em revisão** (resultado sendo verificado).
+- **Limite de posição = perda máxima** (definição do livro de regras da Kalshi): padrão de **25.000 Fichas** por pessoa e por mercado, configurável. Conta o custo das posições + as garantias de ordens abertas + a nova ordem.
+- **Estados do mercado:** `aberto` → `encerrado` → `liquidado`. Também pode estar **pausado** (negociação suspensa; só as ordens marcadas "cancelar ao pausar" são canceladas) ou **em revisão** (resultado sendo verificado).
+- **Ordens com vencimento** são canceladas pelo agendador a cada 30 s e também na hora de casar.
 - **Encerramento automático** no horário: um agendador roda a cada 30 s, fecha o mercado, cancela as ordens abertas e devolve as garantias.
 - **Regras de resolução** e **fonte oficial** em cada mercado.
 - **Liquidação:** paga 100¢ por contrato vencedor, zera as posições, registra o resultado e notifica os usuários.
@@ -101,12 +116,41 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 - **50 Fichas por dia** por usuário (dia contado no horário de Brasília), no botão 🎁 do topo.
 - O bônus **não conta como lucro**: carteira e ranking descontam o total de bônus recebido.
 
-### 2.10 O que NÃO foi copiado (e por quê)
-| Item da Kalshi | Motivo |
+### 2.9.2 Combos (como os "Combos" da Kalshi)
+- Junta de **2 a 10 pernas** (Sim ou Não) de **eventos diferentes** num contrato só. Mercados escalares não entram.
+- Paga **100¢ por contrato se todas as pernas acertarem** e 0 se qualquer uma errar.
+- **Cotação (RFQ):** o formador de mercado cota o preço, válido por **15 segundos** e de uso único. Preço = chance de todas acertarem (produto das chances) + 5% de margem + 1¢. Como na Kalshi, o usuário é sempre o tomador (taker).
+- **Taxa:** a mesma fórmula de taker sobre o preço do combo.
+- **Garantia:** quem compra paga preço × contratos; o formador trava (100 − preço) × contratos. As duas partes juntas garantem os 100¢.
+- **Vender antes do fim:** o formador cota a recompra (chance atual − 5% − 1¢), também válida por 15 s.
+- **Liquidação automática:** quando uma perna é liquidada, os combos que a contêm são verificados. Uma perna errada = combo perdido na hora; todas certas = pagamento na hora.
+
+### 2.9.3 Rendimento (APY), como na Kalshi
+- **3,5% ao ano** (variável `INTEREST_APY`), sobre **saldo + garantias de ordens + posições + combos**, avaliados pelo último preço.
+- Calculado **todo dia** (fechamento do dia, horário de Brasília) e **pago no último dia do mês**.
+- Recebe quem teve **valor médio no mês de pelo menos 250 Fichas** (a Kalshi exige US$ 250); abaixo disso, o acumulado do mês é perdido.
+- Não acumula duas vezes o mesmo dia. Se o servidor ficar desligado, recupera até 40 dias.
+- O rendimento **não conta como lucro** no ranking nem na carteira (como o bônus).
+
+### 2.10 Comparação final com a Kalshi
+
+**Igual à Kalshi:** contrato de 100¢; preço de 1¢ a 99¢; livro de ofertas com prioridade preço-tempo; compras de Sim × compras de Não; preço do maker; netting; garantia total; todos os tipos e opções de ordem da seção 2.3; proteção contra autonegociação; alterar e diminuir ordem; taxa taker 7% e maker configurável (ex.: 1,75%) com arredondamento por ordem; limite de posição por perda máxima (25.000); eventos com vários resultados, faixas e exclusividade; escalares; combos com cotação; rendimento sobre saldo e posições; pausa; revisão; encerramento automático; recorrência; formador de mercado; API.
+
+**Adaptado (de propósito):**
+| Kalshi | Palpita | Motivo |
+|---|---|---|
+| Dólar e dinheiro real | Fichas virtuais | Proibido no Brasil para esses temas (seção 1) |
+| Bônus de cadastro em dinheiro | 1.000 Fichas + 50 Fichas/dia | Moeda virtual |
+| Rendimento pago pelo banco parceiro | Rendimento em Fichas, criado pela plataforma | Não há banco nem dinheiro |
+| Cotações de combo por vários formadores profissionais | Um formador automático | Não há formadores externos |
+
+**Ainda diferente** (exigiria mudar a unidade básica do sistema, com risco alto para pouco ganho):
+| Kalshi | Palpita |
 |---|---|
-| Dinheiro real, depósitos e saques | Proibido no Brasil para esses temas; exige autorização |
-| Verificação de identidade (KYC) | Só faz sentido com dinheiro real |
-| Câmara de compensação regulada | Estrutura legal da Kalshi nos EUA |
+| Alguns mercados aceitam **frações de contrato** e preços com **décimos de centavo** | Contratos inteiros e preço de 1 em 1¢ (o padrão da maioria dos mercados da Kalshi) |
+| Margem para institucionais, contratos perpétuos, grupos de ordens, RFQ para lotes grandes | Não existem (produtos institucionais) |
+
+**Não copiado:** dinheiro real, depósitos e saques, verificação de identidade (KYC) e câmara de compensação regulada. Tudo isso só existe com dinheiro real e autorização legal.
 
 ---
 
@@ -131,13 +175,16 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 11. **Painel do administrador:** estatísticas; criar evento (resultados/faixas, exclusividade, taxas taker/maker, limite de posição, recorrência, fonte, regras); encerrar, pausar/retomar, marcar em revisão e liquidar Sim/Não.
 12. **API para desenvolvedores** com chaves (`Authorization: Bearer plp_...`), até 5 por usuário, guardadas só como hash.
 13. Tema claro/escuro e layout para celular.
-14. **Busca** de mercados na página inicial (ignora acentos) e **favoritos** (☆), com filtro "★ Favoritos".
-15. **Gráfico por período** (1D, 1S, 1M, Tudo) e **gráfico de profundidade** do livro (aba "Profundidade").
-16. **Recuperação de senha:** "Esqueci minha senha" na tela de login. O link vale 1 hora e só pode ser usado uma vez.
+14. **Opções avançadas de ordem** no painel: validade, vencimento, só maker, custo máximo, autonegociação e cancelar ao pausar. **Editar ordem** nas "Suas ordens abertas".
+15. **Combos:** botão "🧩 Adicionar ao combo" no painel de qualquer mercado Sim/Não; página **#/combo** com cotação em contagem regressiva; combos na Carteira com botão **Vender**.
+16. **Rendimento** na Carteira: recebido e acumulado no mês.
+17. **Busca** de mercados na página inicial (ignora acentos) e **favoritos** (☆), com filtro "★ Favoritos".
+18. **Gráfico por período** (1D, 1S, 1M, Tudo) e **gráfico de profundidade** do livro (aba "Profundidade").
+19. **Recuperação de senha:** "Esqueci minha senha" na tela de login. O link vale 1 hora e só pode ser usado uma vez.
     - Com `RESEND_API_KEY` e `MAIL_FROM` configurados no Railway, o link chega por e-mail (serviço Resend).
     - Sem isso, o admin gera o link em **Admin → Usuários → "Link de senha"** e envia à pessoa.
-17. **Admin → Usuários:** busca por nome/e-mail, saldo, data de cadastro e geração de link de senha.
-18. **App instalável (PWA):** no celular, "Adicionar à tela inicial" instala o Palpita como aplicativo, com ícone próprio. A "casca" do site abre mesmo com internet instável.
+20. **Admin → Usuários:** busca por nome/e-mail, saldo, data de cadastro e geração de link de senha.
+21. **App instalável (PWA):** no celular, "Adicionar à tela inicial" instala o Palpita como aplicativo, com ícone próprio. A "casca" do site abre mesmo com internet instável.
 
 ---
 
@@ -185,8 +232,11 @@ palpita/
 | `comments` | comentários por evento |
 | `password_resets` | links de redefinição de senha (só o hash, validade, uso único) |
 | `watchlist` | favoritos de cada usuário |
+| `portfolio_daily` | valor diário da carteira de cada usuário e rendimento do dia |
+| `combo_quotes` | cotações de combo (compra e venda), validade de 15 s, uso único |
+| `combos` | combos: pernas, contratos, preço, taxa, situação (aberto, acertou, errou, vendido) e pagamento |
 
-**Migrações:** v1→v2 recriou o banco (estrutura incompatível). **v2→v3 só acrescenta** colunas e tabelas, sem apagar nada: tipo de mercado, piso/teto/unidade, valor apurado, pagamento do Sim, bônus, redefinição de senha e favoritos. Também cria o mercado escalar de exemplo da Selic, uma única vez.
+**Migrações:** v1→v2 recriou o banco (estrutura incompatível). **v3→v4 só acrescenta**: opções de ordem (validade, vencimento, só maker, só reduzir, custo máximo, id do cliente, autonegociação, cancelar ao pausar), taxa acumulada por ordem, motivo do cancelamento, limite por perda máxima, rendimento e combos. **v2→v3 também só acrescenta** colunas e tabelas, sem apagar nada: tipo de mercado, piso/teto/unidade, valor apurado, pagamento do Sim, bônus, redefinição de senha e favoritos. Também cria o mercado escalar de exemplo da Selic, uma única vez.
 
 ### API
 | Método | Rota | Descrição |
@@ -215,6 +265,13 @@ palpita/
 | GET | `/api/admin/users?q=` | (admin) usuários |
 | POST | `/api/admin/users/:id/reset-link` | (admin) gerar link de senha |
 | — | `/api/admin/markets/:id/settle` | aceita também `{value}` para mercados escalares |
+| — | `/api/orders` | aceita também `tif`, `expires_at`, `post_only`, `reduce_only`, `max_cost`, `client_order_id`, `stp`, `cancel_on_pause` |
+| POST | `/api/orders/:id/amend` | alterar ordem `{price, qty}` (diminuir mantém a fila) |
+| POST | `/api/combos/quote` | cotação de combo `{qty, legs:[{marketId, side}]}` |
+| POST | `/api/combos/:id/sell-quote` | cotação de recompra |
+| POST | `/api/combos/accept` | aceitar cotação `{quoteId}` |
+| GET | `/api/combos` | combos do usuário com valor atual |
+| POST | `/api/admin/interest/run` | (admin) processar o rendimento de um dia `{day: AAAA-MM-DD}` (seguro repetir) |
 
 ### Segurança
 - Senhas só como hash bcrypt; chaves de API só como hash SHA-256
@@ -238,6 +295,7 @@ palpita/
 | `RESEND_API_KEY` | opcional; chave do Resend para enviar o e-mail de redefinição de senha |
 | `MAIL_FROM` | opcional; remetente do e-mail, ex.: `Palpita <nao-responda@seudominio.com>` (domínio verificado no Resend) |
 | `APP_URL` | opcional; endereço público usado nos links (padrão: o próprio endereço do site) |
+| `INTEREST_APY` | opcional; rendimento anual (padrão `0.035` = 3,5%) |
 
 > Nunca coloque valores secretos neste documento nem no código.
 
@@ -260,6 +318,27 @@ palpita/
 ---
 
 ## 7. Testes realizados
+
+### v3.0 (15/12/2026): 37 testes automáticos, todos passando
+Os 23 da v2.1 e mais 14:
+- Tudo ou nada: recusa sem alterar nada; executa quando há contratos suficientes
+- Imediata ou cancela: executa o possível, cancela o resto e não fica no livro
+- Só maker: recusada se cruzasse o livro
+- Custo máximo: 517¢ recusado e 518¢ aceito (500 + taxa de 18¢)
+- Só reduzir: exige "imediata" e posição existente
+- Id do cliente repetido é recusado (409)
+- Autonegociação: `taker_at_cross` cancela a nova; `maker` cancela a antiga e a nova entra no livro
+- Alterar ordem: diminuir mantém o id e a fila e devolve a garantia; mudar o preço cria uma nova ordem
+- Vencimento: ordem vencida não executa e a garantia volta
+- Taxa por ordem: 10 execuções maker de 0,4375¢ = 5¢ no total
+- Pausa: só cancela as ordens "cancelar ao pausar"; negociação bloqueada
+- Limite de posição por perda máxima (25.000 Fichas)
+- Combos: cotação, aceite, uso único, todas certas pagam 100¢ por contrato, uma errada perde, venda de volta e pernas do mesmo evento recusadas
+- Rendimento: acumula e paga no fim do mês, não repete o dia e não conta como lucro
+
+Também testado:
+- **Migração do banco no ar** (simulada v3 → v4): usuário, ordem aberta e bônus preservados; ordens antigas recebem os valores padrão
+- **Navegador real:** "tudo ou nada" recusado, ordem só maker, editar ordem mantendo a fila, montar combo com 2 pernas, cotação com contagem regressiva, aceitar, combo na Carteira, vender combo e rendimento na Carteira
 
 ### v2.1 (15/12/2026): 23 testes automáticos, todos passando
 Os 18 da v2.0 e mais estes:
@@ -299,6 +378,7 @@ Concluído na v2.1: ~~recuperação de senha~~, ~~bônus diário~~, ~~gráfico d
 - [ ] **Varredura de segurança StackHawk:** criar conta e fornecer a chave
 
 **Opcionais (melhorias futuras):**
+- [ ] Frações de contrato e décimos de centavo (a Kalshi tem em alguns mercados; mudaria a unidade de todo o sistema)
 - [ ] WebSocket com livro completo para robôs de alta frequência (hoje: SSE + API REST)
 - [ ] Velas (candles) no gráfico
 - [ ] Fazer o robô formador usar mais de um preço de referência (hoje: último negócio)
@@ -311,6 +391,7 @@ Concluído na v2.1: ~~recuperação de senha~~, ~~bônus diário~~, ~~gráfico d
 |---|---|---|
 | 15/12/2026 | 1.0 | Plataforma inicial: login, mercados Sim/Não, preço automático (LMSR), carteira, ranking, admin. Publicada no Railway. |
 | 15/12/2026 | 1.0.1 | Documento mestre com endereço, deploy, comparação com a Kalshi e situação legal no Brasil |
+| 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
 | 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 
