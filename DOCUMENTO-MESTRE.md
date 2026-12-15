@@ -354,7 +354,9 @@ palpita/
 | `BOT_ENABLED` | opcional; `false` desliga o robô formador de mercado |
 | `RESEND_API_KEY` | opcional; chave do Resend para enviar o e-mail de redefinição de senha |
 | `MAIL_FROM` | opcional; remetente do e-mail, ex.: `Palpita <nao-responda@seudominio.com>` (domínio verificado no Resend) |
-| `APP_URL` | opcional; endereço público usado nos links (padrão: o próprio endereço do site) |
+| `APP_URL` | endereço público usado nos links e no retorno do Google: `https://palpita.predibeacon.com` |
+| `GOOGLE_CLIENT_ID` | identificador do login com Google (projeto "Palpita" no Google Cloud, id `palpita-517817`) |
+| `GOOGLE_CLIENT_SECRET` | chave secreta do login com Google (colada pelo dono; nunca no código) |
 | `INTEREST_APY` | opcional; rendimento anual (padrão `0.035` = 3,5%) |
 | `SETTLEMENT_TIMER_SECONDS` | opcional; prazo de contestação padrão quando a chamada da API não informa (padrão `3600` = 1 hora) |
 
@@ -472,7 +474,9 @@ Concluído nas v3.2 a v3.7: ~~pausa geral~~, ~~ordens em lote~~, ~~grupos de ord
 **Dependem do dono** (precisam de conta, compra ou decisão dele):
 - [ ] **Repositório público:** hoje qualquer pessoa pode ver o código. Tornar privado é uma opção nas configurações do repositório no GitHub
 - [x] ~~**Domínio próprio**~~: feito em 15/12/2026, **palpita.predibeacon.com**
-- [ ] **E-mail automático de senha:** criar conta no Resend, verificar o domínio e colocar `RESEND_API_KEY` e `MAIL_FROM` no Railway
+- [x] ~~**E-mail automático**~~: feito em 15/12/2026. Conta do Resend: palpitapredibeacon@gmail.com; domínio **palpita.predibeacon.com** verificado (região sa-east-1); remetente `Palpita <nao-responda@palpita.predibeacon.com>`. Registros no Cloudflare (todos "DNS only"): `_dmarc` TXT `v=DMARC1; p=none;`, `send.palpita` CNAME `send.forge.rmta.net`, `rsend.palpita` CNAME `rsend-sae1.forge.rmta.net`, `resend._domainkey.palpita` TXT (chave DKIM)
+- [x] ~~**Entrar com Google**~~: feito em 15/12/2026. Google Cloud, projeto "Palpita" (`palpita-517817`), cliente "Palpita Web", retorno `https://palpita.predibeacon.com/api/auth/google/callback`, app publicado ("In production", público External, só escopos básicos: nome, e-mail e foto, sem verificação do Google)
+- [ ] **Primeiro acesso do dono:** entrar com dbdanielbaracho@gmail.com (vira administrador pelo `ADMIN_EMAIL`)
 - [ ] **Varredura de segurança StackHawk:** criar conta e fornecer a chave
 
 **Opcionais (melhorias futuras):**
@@ -491,6 +495,7 @@ Concluído nas v3.2 a v3.7: ~~pausa geral~~, ~~ordens em lote~~, ~~grupos de ord
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 | 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
+| 15/12/2026 | **3.8** | **Entrar com Google e confirmação de e-mail, como na Kalshi:** botão "Continuar com Google" (OpenID Connect no servidor, checagem de state, emissor, destinatário, validade e e-mail verificado); conta Google com o mesmo e-mail é ligada à existente. Cadastro por e-mail exige código de 6 dígitos enviado pelo Resend (15 minutos, 5 tentativas, reenvio a cada 60 s); até confirmar, a conta só consulta. Páginas de Termos de Uso e Política de Privacidade (`/termos.html`, `/privacidade.html`). Migração v9→v10 sem perda de dados (contas antigas ficam confirmadas). 52 + 3 testes. |
 | 15/12/2026 | **3.7** | **Vários formadores cotando o mesmo combo, como na Kalshi:** pedido de cotação aberto a todos, lances de Sim e de Não para a quantidade toda, substituição da cotação, cada formador só vê a sua, quem pede escolhe a cotação e o lado. Página "Cotar combos". Carteira, ranking e rendimento mostram os dois lados do combo. Perna anulada devolve a cada lado o que pagou. Migração v8→v9 sem perda de dados. 52 testes. |
 | 15/12/2026 | **3.6** | **Piso de liquidação e faixas sob demanda, como na Kalshi:** em escalares, o admin sobe o piso; quem tem Sim recebe a diferença na hora; Sim passa a custar preço − piso e receber valor − piso; ordens fora do novo piso são canceladas e as outras devolvem garantia. Carteira, ranking, rendimento e robô consideram o piso. Admin adiciona resultado ou faixa a evento aberto. Migração v7→v8 sem perda de dados. 50 testes. |
 | 15/12/2026 | **3.5** | **Determinado, contestação e correção, como na Kalshi:** o resultado definido pelo admin fica `determinado` com prazo de contestação (padrão 1 hora); quem tem posição contesta; o admin corrige (prazo recomeça) ou rejeita; ao fim do prazo o agendador paga. Botões no painel (pagar agora, corrigir, rejeitar), lista de contestações e formulário de contestação na página do mercado. Migração v6→v7 sem perda de dados. 48 testes. |
