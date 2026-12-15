@@ -492,3 +492,23 @@ test('grupos de ordens: passou do limite em 15 s, cancela as ordens do grupo e r
   assert.equal((await B('/order_groups', 'POST', { contracts_limit: 0 })).status, 400);
   assert.equal((await B(`/order_groups/${g.id}`, 'DELETE')).deleted, true);
 });
+
+test('mercado anulado: devolve o custo das posições abertas e as taxas, cancela ordens e desfaz combos', async () => {
+  const m = await freshMarket('Anulado v34?'), other = await freshMarket('Anulado perna dois v34?');
+  const b0 = await bal(B), c0 = await bal(C);
+  await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 40, qty: 10 });
+  await C('/orders', 'POST', { marketId: m, side: 'NO', action: 'BUY', type: 'limit', price: 60, qty: 5 }); // C paga taxa de taker
+  const resting = await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 30, qty: 3 });
+  const q = await C('/combos/quote', 'POST', { qty: 2, legs: [{ marketId: m, side: 'YES' }, { marketId: other, side: 'YES' }] });
+  assert.equal((await C('/combos/accept', 'POST', { quoteId: q.quoteId })).ok, true);
+  assert.ok(await bal(C) < c0);
+  assert.equal((await B(`/admin/markets/${m}/void`, 'POST')).status, 403);
+  const r = await A(`/admin/markets/${m}/void`, 'POST', { reason: 'fonte cancelou o evento' });
+  assert.equal(r.ok, true); assert.equal(r.combos, 1);
+  assert.equal(await bal(B), b0); assert.equal(await bal(C), c0); // todo mundo volta ao saldo de antes
+  const mk = (await B(`/markets/${m}`))._data.market;
+  assert.equal(mk.status, 'voided');
+  assert.equal((await B('/orders?status=cancelled'))._data.find(o => o.id === resting.orderId).cancel_reason, 'market_voided');
+  assert.equal((await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 30, qty: 1 })).status, 400);
+  assert.equal((await A(`/admin/markets/${m}/void`, 'POST')).status, 400);
+});

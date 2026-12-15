@@ -785,6 +785,10 @@ app.post('/api/admin/markets/:id/review', auth, adminOnly, wrap(async (req, res)
   await pool.query('UPDATE markets SET under_review=$2 WHERE id=$1', [id, !!req.body.under_review]);
   broadcast({ type: 'market', id }); res.json({ ok: true });
 }));
+app.post('/api/admin/markets/:id/void', auth, adminOnly, wrap(async (req, res) => {
+  const r = await tx(client => engine.voidMarket(client, int(req.params.id), String(req.body.reason || '').slice(0, 200)));
+  broadcast({ type: 'events' }); res.json({ ok: true, ...r });
+}));
 app.post('/api/admin/markets/:id/settle', auth, adminOnly, wrap(async (req, res) => {
   const id = int(req.params.id);
   const outcome = req.body.outcome === 'YES' ? 'YES' : req.body.outcome === 'NO' ? 'NO' : null;
@@ -870,7 +874,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v3.3 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v3.4 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

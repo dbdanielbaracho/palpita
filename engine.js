@@ -480,6 +480,36 @@ async function cancelAllOrders(client, marketId, reason = 'market_closed', onlyC
   return rows.length;
 }
 
+// Mercado anulado (como a regra 2.8 da Kalshi): todas as ordens são canceladas e cada pessoa recebe de volta o que pagou
+// para entrar nas posições ainda abertas, mais as taxas pagas neste mercado. Combos com esta perna são desfeitos e
+// cada lado recebe o que colocou. Lucro ou prejuízo de posições já fechadas antes da anulação continua como está.
+async function voidMarket(client, marketId, reason = '') {
+  await lock(client);
+  const m = await getMarket(client, marketId);
+  if (m.status === 'settled' || m.status === 'voided') throw new TradeError('Este mercado já foi liquidado ou anulado.');
+  await cancelAllOrders(client, marketId, 'market_voided');
+  const { rows } = await client.query('SELECT * FROM positions WHERE market_id=$1 AND (yes_qty>0 OR no_qty>0 OR fees_paid>0)', [marketId]);
+  let refunded = 0, people = 0;
+  for (const p of rows) {
+    const refund = Number(p.yes_cost) + Number(p.no_cost) + Number(p.fees_paid);
+    if (refund > 0) { await moveBalance(client, p.user_id, refund); refunded += refund; people++; }
+    await client.query(`UPDATE positions SET yes_qty=0, no_qty=0, yes_cost=0, no_cost=0, fees_paid=0, realized=realized+$3
+      WHERE user_id=$1 AND market_id=$2`, [p.user_id, marketId, Number(p.fees_paid)]);
+    if (p.yes_qty > 0 || p.no_qty > 0)
+      await client.query(`INSERT INTO settlements (user_id, market_id, outcome, yes_qty, no_qty, payout) VALUES ($1,$2,'VOID',$3,$4,$5)`,
+        [p.user_id, marketId, p.yes_qty, p.no_qty, refund]);
+    if (refund > 0) await notify(client, p.user_id, `"${m.title}" foi anulado${reason ? ` (${reason})` : ''}. Você recebeu de volta ${(refund / 100).toFixed(2)} Fichas.`, `#/mercado/${marketId}`);
+  }
+  await client.query(`UPDATE markets SET status='voided', outcome=NULL, under_review=FALSE, paused=FALSE, settled_at=NOW() WHERE id=$1`, [marketId]);
+  const combos = (await client.query(`SELECT * FROM combos WHERE status='open' AND legs @> $1::jsonb`, [JSON.stringify([{ market_id: marketId }])])).rows;
+  for (const c of combos) {
+    await moveBalance(client, c.user_id, c.price * c.qty + Number(c.fee));
+    await moveBalance(client, c.maker_id, (100 - c.price) * c.qty);
+    await client.query(`UPDATE combos SET status='voided', payout=$2, closed_at=NOW() WHERE id=$1`, [c.id, c.price * c.qty + Number(c.fee)]);
+    await notify(client, c.user_id, `Seu combo #${c.id} foi desfeito porque uma das pernas foi anulada. Você recebeu de volta ${((c.price * c.qty + Number(c.fee)) / 100).toFixed(2)} Fichas.`, '#/carteira');
+  }
+  return { refunded, people, combos: combos.length };
+}
 async function closeMarket(client, marketId) {
   await lock(client);
   const m = await getMarket(client, marketId);
@@ -548,7 +578,7 @@ async function settleMarket(client, marketId, outcome, cascade = true, value = n
   if (cascade && m.kind !== 'scalar' && outcome === 'YES') {
     const ev = (await client.query('SELECT e.* FROM events e WHERE e.id=$1', [m.event_id])).rows[0];
     if (ev.mutually_exclusive) {
-      const others = (await client.query(`SELECT id FROM markets WHERE event_id=$1 AND id<>$2 AND status<>'settled'`, [m.event_id, marketId])).rows;
+      const others = (await client.query(`SELECT id FROM markets WHERE event_id=$1 AND id<>$2 AND status NOT IN ('settled','voided')`, [m.event_id, marketId])).rows;
       for (const o of others) { await settleMarket(client, o.id, 'NO', false); cascaded++; }
     }
   }
@@ -611,4 +641,4 @@ async function quote(db, { userId, marketId, side, price, qty, type }) {
     total: cost + fees + restingCollateral, payoutIfWin: (filled + resting) * 100 };
 }
 
-module.exports = { orderGroupAction, orderGroupView, exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };
+module.exports = { voidMarket, orderGroupAction, orderGroupView, exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };

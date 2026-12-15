@@ -10,7 +10,7 @@ const F = cents => nf(cents / 100);                         // centavos -> "12,3
 const SF = cents => (cents >= 0 ? '+' : '−') + F(Math.abs(cents));
 const fmtDate = d => new Date(d).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' });
 const fmtDT = d => new Date(d).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-const sideLbl = s => s === 'YES' ? 'Sim' : 'Não';
+const sideLbl = s => s === 'YES' ? 'Sim' : s === 'VOID' ? 'Anulado' : 'Não';
 const cls = n => n >= 0 ? 'pos' : 'neg';
 const isScalar = m => m.kind === 'scalar';
 const implied = m => m.floor_value + (m.chance / 100) * (m.cap_value - m.floor_value);
@@ -100,6 +100,7 @@ function connectStream() {
 function statusBadge(m) {
   if (m.status === 'settled' && isScalar(m)) return `<span class="badge">Apurado: ${fmtVal(m, m.settle_value)} · Sim pagou ${m.yes_payout}¢</span>`;
   if (m.status === 'settled') return `<span class="badge badge-${m.outcome === 'YES' ? 'yes' : 'no'}">Resultado: ${sideLbl(m.outcome)}</span>`;
+  if (m.status === 'voided') return '<span class="badge">Anulado: dinheiro devolvido</span>';
   if (m.under_review) return '<span class="badge badge-warn">Resultado em revisão</span>';
   if (m.status === 'closed') return '<span class="badge">Encerrado</span>';
   if (m.paused) return '<span class="badge badge-warn">Pausado</span>';
@@ -366,7 +367,8 @@ async function pageMarket(id, params) {
       ${pos.no_qty ? `<div class="kv"><span>Não</span><b>${nf(pos.no_qty, 0)} contratos · custo médio ${nf(pos.no_cost / pos.no_qty, 1)}¢</b></div>` : ''}
       <div class="kv"><span>Lucro realizado</span><b class="${cls(pos.realized)}">${SF(pos.realized)}</b></div></div>` : '';
     if (m.status !== 'open' || m.paused) {
-      panel.innerHTML = `<h2>${m.paused ? 'Negociação pausada' : 'Negociação encerrada'}</h2><p class="sub">${m.status === 'settled'
+      panel.innerHTML = `<h2>${m.paused ? 'Negociação pausada' : 'Negociação encerrada'}</h2><p class="sub">${m.status === 'voided'
+        ? 'Este mercado foi <b>anulado</b>. Todos receberam de volta o que pagaram nas posições abertas e as taxas.' : m.status === 'settled'
         ? (isScalar(m) ? `Valor apurado: <b>${fmtVal(m, m.settle_value)}</b>. Cada Sim pagou ${m.yes_payout}¢ e cada Não pagou ${100 - m.yes_payout}¢.` : `Resultado: <b>${sideLbl(m.outcome)}</b>. Os contratos vencedores já foram pagos.`)
         : m.under_review ? 'O resultado está em revisão pela administração.' : m.paused ? 'A administração pausou temporariamente este mercado.' : 'Aguardando a definição do resultado.'}</p>${posHtml}`;
       return;
@@ -519,7 +521,7 @@ async function pagePortfolio() {
       <div class="card section"><h2>Combos</h2>${p.combos.length ? `<div class="table-wrap"><table><thead><tr><th>Combo</th><th>Pernas</th><th class="num">Contratos</th><th class="num">Pago</th><th class="num">Valor agora</th><th>Situação</th><th></th></tr></thead><tbody>
         ${p.combos.map(c => `<tr><td>#${c.id}</td><td>${c.legs.map(l => `<div class="small"><b class="${l.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(l.side)}</b> ${esc(l.title)}${l.status === 'settled' ? (l.outcome === l.side ? ' ✔' : ' ✘') : ''}</div>`).join('')}</td>
           <td class="num">${nf(c.qty, 0)}</td><td class="num">${c.price}¢</td><td class="num">${c.status === 'open' ? `${F(c.value)} (${nf(c.fair, 1)}%)` : '—'}</td>
-          <td>${{ open: 'Aberto', won: '<b class="pos">Acertou</b>', lost: '<span class="neg">Errou</span>', sold: 'Vendido' }[c.status]}${c.status !== 'open' && c.payout ? ' · ' + F(c.payout) : ''}</td>
+          <td>${{ open: 'Aberto', won: '<b class="pos">Acertou</b>', lost: '<span class="neg">Errou</span>', sold: 'Vendido', voided: 'Desfeito (perna anulada)' }[c.status]}${c.status !== 'open' && c.payout ? ' · ' + F(c.payout) : ''}</td>
           <td class="num">${c.status === 'open' ? `<button class="btn btn-ghost btn-sm" data-sellcombo="${c.id}">Vender</button>` : ''}</td></tr>`).join('')}
         </tbody></table></div>` : '<div class="muted">Nenhum combo. Em qualquer mercado, use "Adicionar ao combo".</div>'}</div>
       <div class="card section"><h2>Ordens abertas</h2>${orders.length ? `<div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Ordem</th><th class="num">Preço</th><th class="num">Restante</th><th></th></tr></thead><tbody>
@@ -742,14 +744,15 @@ async function pageAdmin() {
         <thead><tr><th>Mercado</th><th>Situação</th><th class="num">Chance</th><th>Ações</th></tr></thead><tbody>
         ${events.flatMap(e => e.markets.map(m => `<tr><td><a href="#/mercado/${m.id}" class="link">${esc(e.title)}${e.markets.length > 1 ? ' — ' + esc(m.title) : ''}</a></td>
           <td>${statusBadge(m)}</td><td class="num">${m.chance}%</td>
-          <td>${m.status === 'settled' ? '—' : `<div class="admin-row">
+          <td>${m.status === 'settled' || m.status === 'voided' ? '—' : `<div class="admin-row">
             ${m.status === 'open' ? `<button class="btn btn-ghost" data-act="close" data-id="${m.id}">Encerrar</button>
               <button class="btn btn-ghost" data-act="pause" data-v="${m.paused ? 0 : 1}" data-id="${m.id}">${m.paused ? 'Retomar' : 'Pausar'}</button>` : ''}
             <button class="btn btn-ghost" data-act="review" data-v="${m.under_review ? 0 : 1}" data-id="${m.id}">${m.under_review ? 'Tirar de revisão' : 'Em revisão'}</button>
             ${m.status !== 'closed' ? '' : isScalar(m) ? `<input class="sv" type="number" step="any" placeholder="Valor apurado${m.unit ? ' (' + esc(m.unit.trim()) + ')' : ''}" data-sv="${m.id}">
               <button class="btn btn-primary" data-act="settle" data-scalar="1" data-id="${m.id}">Liquidar</button>`
             : `<button class="btn btn-yes" data-act="settle" data-out="YES" data-id="${m.id}">Liquidar Sim</button>
-            <button class="btn btn-no" data-act="settle" data-out="NO" data-id="${m.id}">Liquidar Não</button>`}</div>`}</td></tr>`)).join('')}
+            <button class="btn btn-no" data-act="settle" data-out="NO" data-id="${m.id}">Liquidar Não</button>`}
+            <button class="btn btn-ghost" data-act="void" data-id="${m.id}">Anular</button></div>`}</td></tr>`)).join('')}
         </tbody></table></div></div>
       <div class="card section"><h2>Usuários</h2>
         <input id="uq" class="search" type="search" placeholder="Buscar por nome ou e-mail">
@@ -806,11 +809,12 @@ async function pageAdmin() {
       b.onclick = async () => {
         const id = b.dataset.id, act = b.dataset.act;
         if (act === 'settle' && b.dataset.scalar && $(`[data-sv="${id}"]`).value === '') { toast('Informe o valor apurado.'); return; }
-        if ((act === 'settle' || act === 'close') && !armed) {
+        if ((act === 'settle' || act === 'close' || act === 'void') && !armed) {
           armed = true; const old = b.textContent; b.textContent = 'Confirmar?'; setTimeout(() => { armed = false; b.textContent = old; }, 3000); return;
         }
         try {
           if (act === 'close') await api(`/admin/markets/${id}/close`, { method: 'POST' });
+          if (act === 'void') { const r = await api(`/admin/markets/${id}/void`, { method: 'POST' }); toast(`Mercado anulado. ${r.people} pessoa(s) receberam de volta ${F(r.refunded)} Fichas.`); }
           if (act === 'pause') await api(`/admin/markets/${id}/pause`, { method: 'POST', body: { paused: b.dataset.v === '1' } });
           if (act === 'review') await api(`/admin/markets/${id}/review`, { method: 'POST', body: { under_review: b.dataset.v === '1' } });
           if (act === 'settle') {
