@@ -1605,6 +1605,8 @@ init().then(async () => {
   app.listen(PORT, () => console.log(`Palpita v4.4 rodando na porta ${PORT}`));
   setInterval(scheduler, Number(process.env.SCHEDULER_MS) || 30000); scheduler();
   if (BOT_ON()) await bot.refreshAll(pool);
+  else { const n = await withdrawBot('mm_off'); if (n) console.log(`Robô desligado: ${n} ofertas retiradas do livro.`); }
+  if (!COMBO_BOT_ON()) await pool.query(`UPDATE rfq_quotes SET status='expired' WHERE maker_id=$1 AND status='open'`, [await bot.botId(pool)]);
   setInterval(() => { if (BOT_ON()) bot.refreshAll(pool).then(() => broadcast({ type: 'events' })).catch(() => {}); }, 90000);
 }).catch(e => { console.error('Falha ao iniciar:', e); process.exit(1); });
 
