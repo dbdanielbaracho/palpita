@@ -18,6 +18,8 @@ function client() {
 }
 const A = client(), B = client(), C = client();
 const bal = async c => (await c('/me')).user.balance;
+// Como na Kalshi, o resultado só é definido depois do encerramento: encerra e então liquida.
+const settle = async (id, body) => { await A(`/admin/markets/${id}/close`, 'POST'); return A(`/admin/markets/${id}/settle`, 'POST', body); };
 const M = 5; // IPCA (mercado Sim/Não)
 
 test('cadastro e saldo inicial', async () => {
@@ -97,7 +99,7 @@ test('ordem a mercado sem ofertas é recusada', async () => {
 
 test('somente admin liquida; liquidação paga 100¢ por contrato vencedor e devolve colateral', async () => {
   assert.equal((await B(`/admin/markets/${M}/settle`, 'POST', { outcome: 'YES' })).status, 403);
-  const r = await A(`/admin/markets/${M}/settle`, 'POST', { outcome: 'YES' });
+  const r = await settle(M, { outcome: 'YES' });
   assert.equal(r.ok, true);
   assert.equal(await bal(B), 99690 + 700);
   assert.equal(await bal(A), 99905 + 300);
@@ -115,7 +117,7 @@ test('evento exclusivo: SIM em um resultado liquida os outros como NÃO', async 
   const ev = (await A('/events'))._data.find(e => e.title.includes('Brasileirão'));
   const fla = ev.markets.find(m => m.title === 'Flamengo');
   await B('/orders', 'POST', { marketId: fla.id, side: 'YES', action: 'BUY', type: 'limit', price: 30, qty: 2 });
-  const r = await A(`/admin/markets/${fla.id}/settle`, 'POST', { outcome: 'YES' });
+  const r = await settle(fla.id, { outcome: 'YES' });
   assert.equal(r.cascaded, ev.markets.length - 1);
   const after = (await A(`/events/${ev.id}`))._data.markets;
   assert.ok(after.every(m => m.status === 'settled'));
@@ -167,7 +169,7 @@ test('contrato escalar: paga proporcional ao valor apurado', async () => {
   const r = await C('/orders', 'POST', { marketId: sm.id, side: 'NO', action: 'BUY', type: 'market', qty: 10 });
   assert.equal(r.filled, 10);
   // Selic final 11% → Sim paga (11−8)/(16−8) = 37,5% → 38¢; Não paga 62¢
-  const s = await A(`/admin/markets/${sm.id}/settle`, 'POST', { value: 11 });
+  const s = await settle(sm.id, { value: 11 });
   assert.equal(s.yesPay, 38);
   assert.equal(await bal(B), b0 - 500 + 380);
   assert.equal(await bal(C), c0 - 500 - r.fees + 620);
@@ -179,7 +181,7 @@ test('escalar: valor fora da faixa fica limitado entre 0¢ e 100¢', async () =>
   const r = await A('/admin/events', 'POST', { title: 'Quantos gols no clássico de teste?', category: 'Esportes', kind: 'scalar',
     floor_value: 0, cap_value: 4, unit: ' gols', close_at: new Date(Date.now() + 864e5).toISOString(), initial_price: 50 });
   const id = (await A(`/events/${r.id}`))._data.markets[0].id;
-  const s = await A(`/admin/markets/${id}/settle`, 'POST', { value: 9 });
+  const s = await settle(id, { value: 9 });
   assert.equal(s.yesPay, 100);
   const bad = await A('/admin/events', 'POST', { title: 'Escalar inválido de teste', category: 'Esportes', kind: 'scalar',
     floor_value: 5, cap_value: 5, close_at: new Date(Date.now() + 864e5).toISOString() });
@@ -351,9 +353,9 @@ test('combos: cotação, aceite, acerto de todas as pernas paga 100¢ por contra
   assert.equal(acc.ok, true);
   assert.equal(await bal(B), b0 - q.cost);
   assert.equal((await B('/combos/accept', 'POST', { quoteId: q.quoteId })).status, 400); // cotação de uso único
-  await A(`/admin/markets/${l1}/settle`, 'POST', { outcome: 'YES' });
+  await settle(l1, { outcome: 'YES' });
   assert.equal((await B('/combos'))._data[0].status, 'open');
-  await A(`/admin/markets/${l2}/settle`, 'POST', { outcome: 'NO' });
+  await settle(l2, { outcome: 'NO' });
   const c = (await B('/combos'))._data.find(x => x.id === acc.comboId);
   assert.equal(c.status, 'won'); assert.equal(await bal(B), b0 - q.cost + 1000);
 });
@@ -362,7 +364,7 @@ test('combos: uma perna errada perde o combo; venda de volta ao formador', async
   const l1 = await freshMarket('Combo perde perna um?'), l2 = await freshMarket('Combo perde perna dois?');
   const q = await C('/combos/quote', 'POST', { qty: 5, legs: [{ marketId: l1, side: 'YES' }, { marketId: l2, side: 'YES' }] });
   const acc = await C('/combos/accept', 'POST', { quoteId: q.quoteId });
-  await A(`/admin/markets/${l1}/settle`, 'POST', { outcome: 'NO' });
+  await settle(l1, { outcome: 'NO' });
   assert.equal((await C('/combos'))._data.find(x => x.id === acc.comboId).status, 'lost');
   const l3 = await freshMarket('Combo venda perna um?'), l4 = await freshMarket('Combo venda perna dois?');
   const q2 = await C('/combos/quote', 'POST', { qty: 5, legs: [{ marketId: l3, side: 'YES' }, { marketId: l4, side: 'YES' }] });
@@ -388,4 +390,46 @@ test('rendimento (APY): acumula por dia e paga no fim do mês, fora do lucro do 
   const again = await A('/admin/interest/run', 'POST', { day: '2026-11-30' });
   assert.equal(again.users, 0); // não acumula duas vezes o mesmo dia
   assert.equal((await B('/portfolio')).interest_total, pf.interest_total);
+});
+
+// ---------- v3.1: regras alinhadas à Kalshi ----------
+test('ciclo de vida: mercado aberto não pode ser liquidado antes de encerrar', async () => {
+  const id = await freshMarket('Teste liquidar aberto v31?');
+  const r = await A(`/admin/markets/${id}/settle`, 'POST', { outcome: 'YES' });
+  assert.equal(r.status, 400); assert.match(r.error, /Encerre o mercado/);
+  assert.equal((await settle(id, { outcome: 'YES' })).ok, true);
+});
+
+test('resultado em revisão suspende a negociação', async () => {
+  const id = await freshMarket('Teste revisao v31?');
+  await A(`/admin/markets/${id}/review`, 'POST', { under_review: true });
+  const r = await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 40, qty: 1 });
+  assert.equal(r.status, 400); assert.match(r.error, /revisão/);
+  await A(`/admin/markets/${id}/review`, 'POST', { under_review: false });
+  assert.ok((await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 40, qty: 1 })).orderId);
+});
+
+test('ordem no livro reserva também a taxa de maker, e cancelar devolve tudo', async () => {
+  const r = await A('/admin/events', 'POST', { title: 'Teste reserva taxa maker v31?', category: 'Economia', close_at: new Date(Date.now() + 864e5).toISOString(),
+    initial_price: 50, maker_fee_rate: 0.0175 });
+  const id = (await A(`/events/${r.id}`))._data.markets[0].id;
+  const b0 = await bal(B);
+  const o = await B('/orders', 'POST', { marketId: id, side: 'YES', action: 'BUY', type: 'limit', price: 50, qty: 10 });
+  assert.equal(await bal(B), b0 - 500 - 5); // 500¢ de colateral + 5¢ de taxa máxima (1,75% × 10 × 0,50 × 0,50, arredondado para cima)
+  await B(`/orders/${o.orderId}`, 'DELETE');
+  assert.equal(await bal(B), b0);
+});
+
+test('combos: limite de perda máxima por pessoa', async () => {
+  const l1 = await freshMarket('Combo limite perna um v31?'), l2 = await freshMarket('Combo limite perna dois v31?');
+  const r = await B('/combos/quote', 'POST', { qty: 100000, legs: [{ marketId: l1, side: 'YES' }, { marketId: l2, side: 'YES' }] });
+  assert.equal(r.status, 400); assert.match(r.error, /Limite de perda máxima/);
+});
+
+test('robô formador: o preço justo anda devagar com pouco volume', () => {
+  const { nextFair } = require('../bot');
+  assert.equal(nextFair(50, 99, 2), 51);    // negócio pequeno a 99¢ move só 1¢
+  assert.equal(nextFair(50, 99, 500), 53);  // com volume normal, até 3¢
+  assert.equal(nextFair(50, null, 0), 50);  // sem negócios, não muda
+  assert.equal(nextFair(94, 99, 500), 95);  // limitado entre 5¢ e 95¢
 });

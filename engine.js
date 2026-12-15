@@ -34,8 +34,14 @@ function tradable(m) {
   if (m.status !== 'open') return 'Este mercado está encerrado.';
   if (new Date(m.close_at) <= new Date()) return 'Este mercado está encerrado.';
   if (m.paused) return 'A negociação deste mercado está pausada.';
+  // Como na Kalshi, só o estado "ativo" negocia: mercado com resultado em revisão não aceita ordens.
+  if (m.under_review) return 'O resultado deste mercado está em revisão; a negociação está suspensa.';
   return null;
 }
+
+// Garantia da taxa de maker: uma ordem que fica no livro trava também a taxa máxima que pode pagar como maker,
+// para nunca ser cancelada por falta de saldo na hora de executar.
+function makerFeeReserve(rate, qty, price) { return rate && qty > 0 ? Math.ceil(rate * qty * price * (100 - price) / 100 - 1e-9) : 0; }
 
 async function getPosition(client, userId, marketId) {
   const { rows } = await client.query('SELECT * FROM positions WHERE user_id=$1 AND market_id=$2', [userId, marketId]);
@@ -66,7 +72,8 @@ async function applySide(client, order, qty, price, feeCents) {
   // Uso planejado da cobertura e da reserva
   const coveredUse = Math.min(qty, order.covered_remaining);
   const uncovered = qty - coveredUse;
-  const fromReserve = Math.min(order.reserved, uncovered * order.price);
+  // A reserva cobre o preço da parte descoberta e a taxa de maker (ver makerFeeReserve)
+  const fromReserve = Math.min(order.reserved, uncovered * order.price + feeCents);
 
   const delta = fromReserve - qty * price - feeCents + 100 * netted;
   // Verifica saldo: libera a reserva usada e cobra o custo; o netting devolve 100¢ por par.
@@ -184,23 +191,36 @@ async function placeOrder(client, p) {
   }
   const covered = Math.min(wanted, free);
 
-  // Limite de posição = PERDA MÁXIMA em Fichas (regra da Kalshi), contando posição + garantias de ordens abertas
-  if (!user.is_bot) {
-    const resv = (await client.query(
-      `SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND market_id=$2 AND status='open'`, [p.userId, m.id])).rows[0].r;
-    const exposure = pos.yes_cost + pos.no_cost + resv + (wanted - covered) * price;
-    if (exposure > m.max_loss_limit)
-      throw new TradeError(`Limite de posição deste mercado: perda máxima de ${(m.max_loss_limit / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2 })} Fichas.`);
-  }
-
-  if (type === 'limit' && tif === 'gtc' && user.balance < (wanted - covered) * price)
-    throw new TradeError(`Saldo insuficiente. Esta ordem precisa de ${((wanted - covered) * price / 100).toFixed(2)} Fichas de garantia.`);
-
   // Livro do lado oposto que cruza com esta ordem (melhor preço primeiro; mesmo preço, mais antiga primeiro)
   const book = (await client.query(
     `SELECT * FROM orders WHERE market_id=$1 AND side=$2 AND status='open' AND price >= $3 ORDER BY price DESC, id ASC`,
     [m.id, other(side), 100 - price])).rows;
   const live = book.filter(o => !expired(o));
+
+  // Limite de posição = PERDA MÁXIMA em Fichas (regra da Kalshi), contando posição + garantias de ordens abertas.
+  // A parte nova é avaliada pelo custo real: o que executa na hora sai pelo preço do maker (e não pelo limite,
+  // que numa ordem a mercado seria 99¢); só o que fica no livro conta pelo preço da ordem.
+  if (!user.is_bot) {
+    const resv = (await client.query(
+      `SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND market_id=$2 AND status='open'`, [p.userId, m.id])).rows[0].r;
+    let skip = covered, need = wanted - covered, newCost = 0;
+    for (const mk of live) {
+      if (need <= 0) break;
+      if (mk.user_id === p.userId) { if (stp === 'maker') continue; break; }
+      let q = mk.remaining; const s = Math.min(skip, q); skip -= s; q -= s;
+      const u = Math.min(need, q); newCost += u * (100 - mk.price); need -= u;
+    }
+    if (tif === 'gtc') newCost += need * price;
+    const exposure = pos.yes_cost + pos.no_cost + resv + newCost;
+    if (exposure > m.max_loss_limit)
+      throw new TradeError(`Limite de posição deste mercado: perda máxima de ${(m.max_loss_limit / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2 })} Fichas.`);
+  }
+
+  if (type === 'limit' && tif === 'gtc') {
+    const needGtc = (wanted - covered) * price + makerFeeReserve(m.maker_fee_rate, wanted, price);
+    if (user.balance < needGtc)
+      throw new TradeError(`Saldo insuficiente. Esta ordem precisa de ${(needGtc / 100).toFixed(2)} Fichas de garantia.`);
+  }
 
   if (postOnly && live.length) throw new TradeError('Ordem "só maker" recusada: ela executaria na hora contra o livro.');
 
@@ -277,7 +297,7 @@ async function placeOrder(client, p) {
   // O que sobrou: 'gtc' fica no livro com garantia travada; 'ioc' e mercado cancelam o resto
   if (order.remaining > 0 && tif === 'gtc' && !selfStop) {
     const uncovered = Math.max(0, order.remaining - order.covered_remaining);
-    const need = uncovered * price;
+    const need = uncovered * price + makerFeeReserve(m.maker_fee_rate, order.remaining, price);
     if (await moveBalance(client, order.user_id, -need)) { order.reserved += need; order.status = 'open'; }
     else { order.status = 'cancelled'; order.cancel_reason = 'insufficient_funds'; }
   } else if (order.remaining > 0) {
@@ -334,10 +354,13 @@ async function amendOrder(client, orderId, userId, { price, qty }) {
     const dec = o.remaining - newQty;
     const uncovered = o.remaining - o.covered_remaining;
     const fromUnc = Math.min(dec, uncovered);
-    const release = Math.min(o.reserved, fromUnc * o.price);
+    o.covered_remaining -= (dec - fromUnc);
+    // Garantia que continua necessária: preço da parte descoberta + taxa máxima de maker do que sobrou
+    const mk = await getMarket(client, o.market_id);
+    const needed = (newQty - o.covered_remaining) * o.price + makerFeeReserve(mk.maker_fee_rate, newQty, o.price);
+    const release = Math.max(0, o.reserved - needed);
     if (release > 0) await moveBalance(client, o.user_id, release);
     o.reserved -= release;
-    o.covered_remaining -= (dec - fromUnc);
     o.remaining = newQty; o.qty -= dec;
     await saveOrder(client, o);
     return { orderId: o.id, status: 'open', resting: o.remaining, kept: true };
@@ -388,6 +411,16 @@ async function settleMarket(client, marketId, outcome, cascade = true, value = n
   await lock(client);
   const m = await getMarket(client, marketId);
   if (m.status === 'settled') throw new TradeError('Mercado já liquidado.');
+  // Como na Kalshi: o resultado só é definido depois que o mercado encerra (ativo → encerrado → determinado → liquidado).
+  // A cascata de um evento exclusivo (cascade = false) encerra os outros resultados junto.
+  if (cascade && m.status === 'open' && new Date(m.close_at) > new Date())
+    throw new TradeError('Encerre o mercado antes de liquidar: o resultado só é definido depois do encerramento.');
+  if (cascade && m.kind !== 'scalar' && outcome === 'YES') {
+    const dup = await client.query(
+      `SELECT 1 FROM markets mk JOIN events e ON e.id=mk.event_id
+       WHERE mk.event_id=$1 AND mk.id<>$2 AND e.mutually_exclusive AND mk.status='settled' AND mk.outcome='YES'`, [m.event_id, marketId]);
+    if (dup.rowCount) throw new TradeError('Evento exclusivo: outro resultado já foi liquidado como SIM.');
+  }
   let yesPay;
   if (m.kind === 'scalar') {
     if (value === null || value === undefined || !Number.isFinite(Number(value))) throw new TradeError('Informe o valor apurado.');
@@ -398,7 +431,7 @@ async function settleMarket(client, marketId, outcome, cascade = true, value = n
     if (outcome !== 'YES' && outcome !== 'NO') throw new TradeError('Resultado deve ser SIM ou NÃO.');
     yesPay = outcome === 'YES' ? 100 : 0; value = null;
   }
-  await cancelAllOrders(client, marketId);
+  await cancelAllOrders(client, marketId, 'market_closed');
   const { rows } = await client.query('SELECT * FROM positions WHERE market_id=$1 AND (yes_qty>0 OR no_qty>0)', [marketId]);
   let paid = 0, winners = 0;
   const desc = m.kind === 'scalar' ? `com valor ${value}${m.unit} (Sim paga ${yesPay}¢, Não paga ${100 - yesPay}¢)` : `como ${outcome === 'YES' ? 'SIM' : 'NÃO'}`;
@@ -479,8 +512,9 @@ async function quote(db, { userId, marketId, side, price, qty, type }) {
   }
   fees = Math.ceil(fees - 1e-9);
   const resting = type === 'limit' ? left : 0;
-  return { filled, avgPrice: filled ? cost / filled : 0, cost, fees, resting, restingCollateral: resting * price,
-    total: cost + fees + resting * price, payoutIfWin: (filled + resting) * 100 };
+  const restingCollateral = resting * price + makerFeeReserve(m.maker_fee_rate, resting, price);
+  return { filled, avgPrice: filled ? cost / filled : 0, cost, fees, resting, restingCollateral,
+    total: cost + fees + restingCollateral, payoutIfWin: (filled + resting) * 100 };
 }
 
-module.exports = { settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };
+module.exports = { makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };

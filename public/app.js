@@ -32,7 +32,7 @@ function addLeg(leg) {
 }
 const TIF_LBL = { gtc: 'Até cancelar', ioc: 'Imediata ou cancela', fok: 'Tudo ou nada' };
 const REASON_LBL = { user: 'cancelada por você', expired: 'venceu', self_trade: 'autonegociação', ioc: 'resto cancelado (imediata)', fok: 'tudo ou nada',
-  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração' };
+  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração', bot_refresh: 'renovação do formador' };
 
 async function toggleWatch(eventId, on) {
   if (!me) { location.hash = '#/entrar'; return; }
@@ -735,7 +735,7 @@ async function pageAdmin() {
             ${m.status === 'open' ? `<button class="btn btn-ghost" data-act="close" data-id="${m.id}">Encerrar</button>
               <button class="btn btn-ghost" data-act="pause" data-v="${m.paused ? 0 : 1}" data-id="${m.id}">${m.paused ? 'Retomar' : 'Pausar'}</button>` : ''}
             <button class="btn btn-ghost" data-act="review" data-v="${m.under_review ? 0 : 1}" data-id="${m.id}">${m.under_review ? 'Tirar de revisão' : 'Em revisão'}</button>
-            ${isScalar(m) ? `<input class="sv" type="number" step="any" placeholder="Valor apurado${m.unit ? ' (' + esc(m.unit.trim()) + ')' : ''}" data-sv="${m.id}">
+            ${m.status !== 'closed' ? '' : isScalar(m) ? `<input class="sv" type="number" step="any" placeholder="Valor apurado${m.unit ? ' (' + esc(m.unit.trim()) + ')' : ''}" data-sv="${m.id}">
               <button class="btn btn-primary" data-act="settle" data-scalar="1" data-id="${m.id}">Liquidar</button>`
             : `<button class="btn btn-yes" data-act="settle" data-out="YES" data-id="${m.id}">Liquidar Sim</button>
             <button class="btn btn-no" data-act="settle" data-out="NO" data-id="${m.id}">Liquidar Não</button>`}</div>`}</td></tr>`)).join('')}

@@ -11,10 +11,10 @@
 |---|---|
 | **Nome** | Palpita (nome provisório) |
 | **O que é** | Plataforma de mercados de previsão que reproduz a **lógica de negócio da Kalshi** (livro de ofertas, ordens, taxas, eventos, liquidação), com marca e visual próprios |
-| **Versão atual** | **3.0** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
+| **Versão atual** | **3.1** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
 | **Moeda** | Somente **Fichas virtuais**: não podem ser compradas nem trocadas por dinheiro ou prêmios |
 | **Dono** | dbdanielbaracho |
-| **Código** | https://github.com/dbdanielbaracho/palpita (privado) |
+| **Código** | https://github.com/dbdanielbaracho/palpita (**público** hoje; tornar privado é decisão do dono, nas configurações do repositório no GitHub) |
 | **Hospedagem** | Railway (projeto `palpita`), com deploy automático a cada push na branch `main` |
 | **Site no ar** | https://palpita-production.up.railway.app |
 | **Início** | 15/12/2026 |
@@ -60,10 +60,11 @@
 | **Cancelar ao pausar** | `cancel_order_on_pause` | Se o mercado for pausado, só estas ordens são canceladas; as demais esperam a volta. |
 | **Alterar / diminuir** | amend / decrease | Diminuir a quantidade no mesmo preço **mantém a prioridade** na fila. Mudar o preço ou aumentar cria uma ordem nova, que vai para o fim da fila. |
 
-Toda ordem cancelada guarda o motivo: por você, venceu, autonegociação, resto de "imediata", mercado pausado, mercado encerrado, alterada, saldo insuficiente ou administração.
+Toda ordem cancelada guarda o motivo: por você, venceu, autonegociação, resto de "imediata", mercado pausado, mercado encerrado, alterada, saldo insuficiente, administração ou renovação do formador de mercado.
 
 ### 2.4 Colateral (garantia total)
 - Ordem limitada de compra: **preço × contratos** fica travado do saldo até executar ou ser cancelada.
+- Se o mercado cobra **taxa de maker**, a ordem que fica no livro trava também a **taxa máxima** que ela pode pagar (fórmula da seção 2.6 sobre a quantidade da ordem). Assim, uma ordem no livro nunca é cancelada por falta de saldo na hora de executar. O que não for usado volta ao executar ou cancelar. *Decisão do Palpita: a documentação da Kalshi não diz como ela reserva a taxa de maker.*
 - **Venda coberta** (quem já tem o contrato e vende) não trava garantia. A cobertura é controlada para que a mesma posição não cubra duas vendas.
 - Ao executar a um preço melhor que o limite, ou ao cancelar, a diferença volta para o saldo.
 - Saldo nunca fica negativo: toda movimentação é verificada de forma atômica no banco.
@@ -97,8 +98,11 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 - A negociação é igual à dos outros mercados (livro, ordens, taxas, limites).
 
 ### 2.8 Limites, ciclo de vida e resolução
-- **Limite de posição = perda máxima** (definição do livro de regras da Kalshi): padrão de **25.000 Fichas** por pessoa e por mercado, configurável. Conta o custo das posições + as garantias de ordens abertas + a nova ordem.
-- **Estados do mercado:** `aberto` → `encerrado` → `liquidado`. Também pode estar **pausado** (negociação suspensa; só as ordens marcadas "cancelar ao pausar" são canceladas) ou **em revisão** (resultado sendo verificado).
+- **Limite de posição = perda máxima** (definição do livro de regras da Kalshi): padrão de **25.000 Fichas** por pessoa e por mercado, configurável. Conta o custo das posições + as garantias de ordens abertas + a nova ordem. Na ordem a mercado, conta o custo real de cada execução no preço do maker (não 99¢ por contrato), e a parte coberta por posição não conta.
+- **Estados do mercado** (ciclo de vida da Kalshi: ativo → encerrado → determinado → liquidado): `aberto` → `encerrado` → `liquidado`. **Só se liquida depois de encerrar**: o admin encerra (ou o horário encerra) e só então define o resultado.
+- **Pausado:** negociação suspensa; só as ordens marcadas "cancelar ao pausar" são canceladas, as outras esperam (como na Kalshi).
+- **Em revisão:** resultado sendo verificado; **novas ordens e alterações ficam bloqueadas** até sair da revisão.
+- **Evento exclusivo:** só um resultado pode ser liquidado como Sim; um segundo Sim é recusado.
 - **Ordens com vencimento** são canceladas pelo agendador a cada 30 s e também na hora de casar.
 - **Encerramento automático** no horário: um agendador roda a cada 30 s, fecha o mercado, cancela as ordens abertas e devolve as garantias.
 - **Regras de resolução** e **fonte oficial** em cada mercado.
@@ -107,9 +111,13 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 
 ### 2.9 Formador de mercado (liquidez)
 - Um usuário robô ("Formador de Mercado") mantém **3 níveis de ofertas de cada lado** (1¢, 3¢ e 6¢ de distância do preço justo; 60, 120 e 250 contratos).
-- O **preço justo** é o último preço negociado (ou a chance inicial do mercado).
-- As ofertas são renovadas 3 segundos depois de cada negócio e a cada 90 segundos.
-- O robô não aparece no ranking, não faz login e não tem limite de posição.
+- O **preço justo** parte da **média dos negócios da última hora, ponderada pelo volume** (ou da chance inicial do mercado, se não houver negócios).
+- **Proteção contra manipulação:** a cada renovação, o preço justo anda no máximo **1¢** quando houve menos de 100 contratos negociados na última hora, e no máximo **3¢** com volume normal. Assim, duas contas que negociam entre si a um preço extremo não arrastam as ofertas do robô.
+- **Limite de estoque:** o robô para de comprar um lado quando já tem **2.000 contratos** dele naquele mercado (variável `BOT_MAX_POSITION`).
+- Não oferta em mercado pausado, em revisão ou encerrado.
+- As ofertas são renovadas 3 segundos depois de cada negócio e a cada 90 segundos; as antigas são canceladas com o motivo "renovação do formador".
+- O robô não aparece no ranking e não faz login.
+- *Decisão do Palpita: a Kalshi usa formadores de mercado profissionais e não publica como eles calculam o preço.*
 - Para desligar: variável `BOT_ENABLED=false` no Railway.
 
 ### 2.9.1 Bônus diário
@@ -124,6 +132,8 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 - **Garantia:** quem compra paga preço × contratos; o formador trava (100 − preço) × contratos. As duas partes juntas garantem os 100¢.
 - **Vender antes do fim:** o formador cota a recompra (chance atual − 5% − 1¢), também válida por 15 s.
 - **Liquidação automática:** quando uma perna é liquidada, os combos que a contêm são verificados. Uma perna errada = combo perdido na hora; todas certas = pagamento na hora.
+- **Limite de perda:** cada pessoa pode ter no máximo **25.000 Fichas** de custo em combos abertos com as mesmas pernas. *Decisão do Palpita: a Kalshi não publica o limite de combos.*
+- **Perna anulada:** o Palpita não anula mercados, então não há regra para isso. (A Kalshi não documenta o que acontece com o combo nesse caso.)
 
 ### 2.9.3 Rendimento (APY), como na Kalshi
 - **3,5% ao ano** (variável `INTEREST_APY`), sobre **saldo + garantias de ordens + posições + combos**, avaliados pelo último preço.
@@ -134,7 +144,9 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 
 ### 2.10 Comparação final com a Kalshi
 
-**Igual à Kalshi:** contrato de 100¢; preço de 1¢ a 99¢; livro de ofertas com prioridade preço-tempo; compras de Sim × compras de Não; preço do maker; netting; garantia total; todos os tipos e opções de ordem da seção 2.3; proteção contra autonegociação; alterar e diminuir ordem; taxa taker 7% e maker configurável (ex.: 1,75%) com arredondamento por ordem; limite de posição por perda máxima (25.000); eventos com vários resultados, faixas e exclusividade; escalares; combos com cotação; rendimento sobre saldo e posições; pausa; revisão; encerramento automático; recorrência; formador de mercado; API.
+**Igual à Kalshi:** contrato de 100¢; preço de 1¢ a 99¢; livro de ofertas com prioridade preço-tempo; compras de Sim × compras de Não; preço do maker; netting; garantia total; todos os tipos e opções de ordem da seção 2.3; proteção contra autonegociação; alterar e diminuir ordem; taxa taker 7% e maker configurável (ex.: 1,75%) com arredondamento por ordem; limite de posição por perda máxima (25.000); ciclo de vida (liquida só depois de encerrar); eventos com vários resultados, faixas e exclusividade; escalares; combos com cotação (RFQ), em que o usuário é sempre o tomador; rendimento sobre saldo e posições; pausa; revisão; encerramento automático; recorrência; API.
+
+**Decisões do Palpita onde a Kalshi não documenta a regra:** reserva da taxa de maker (2.4), cálculo de preço do formador de mercado (2.9) e limite de combos (2.9.2).
 
 **Adaptado (de propósito):**
 | Kalshi | Palpita | Motivo |
@@ -149,6 +161,18 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 |---|---|
 | Alguns mercados aceitam **frações de contrato** e preços com **décimos de centavo** | Contratos inteiros e preço de 1 em 1¢ (o padrão da maioria dos mercados da Kalshi) |
 | Margem para institucionais, contratos perpétuos, grupos de ordens, RFQ para lotes grandes | Não existem (produtos institucionais) |
+
+**Funcionalidades da Kalshi que o Palpita ainda não tem** (lista para decidir depois; nada disso foi construído):
+| Kalshi | Situação no Palpita |
+|---|---|
+| Etapa **determinado** com prazo antes de liquidar, **contestação** e **correção** do resultado | O admin encerra e liquida direto; não há contestação nem correção |
+| Mercado **anulado** (devolve o dinheiro de todos) | Não existe |
+| **Grupos de ordens** (limite de contratos para um conjunto de ordens) | Não existe |
+| **Ordens em lote** (várias ordens em uma chamada da API) | Uma ordem por chamada |
+| **Limites de liquidação** e mercados com faixas criadas sob demanda | Faixas são criadas pelo admin |
+| Vários formadores cotando o mesmo combo (RFQ aberto) | Um formador automático |
+| **Pausa geral da bolsa** (manutenção) | Só pausa por mercado |
+| Frações de contrato e décimos de centavo | Contratos inteiros, 1¢ |
 
 **Não copiado:** dinheiro real, depósitos e saques, verificação de identidade (KYC) e câmara de compensação regulada. Tudo isso só existe com dinheiro real e autorização legal.
 
@@ -198,7 +222,7 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 | Tempo real | Server-Sent Events (`/api/stream`) |
 | Frontend | HTML + CSS + JavaScript puro (SPA com rotas `#/`), sem etapa de build |
 | Gráficos | Chart.js servido pelo próprio servidor (`/vendor/chart.js`) |
-| Testes | `node --test` (18 testes de ponta a ponta do motor) |
+| Testes | `node --test test/engine.test.js` (42 testes de ponta a ponta do motor) |
 
 ### Estrutura de arquivos
 ```
@@ -218,11 +242,11 @@ palpita/
 ### Banco de dados (criado/migrado automaticamente ao iniciar)
 | Tabela | Conteúdo |
 |---|---|
-| `meta` | versão do esquema (atual: 3) |
+| `meta` | versão do esquema (atual: 5) |
 | `users` | nome, e-mail, hash da senha, saldo (centavos), admin, robô |
 | `api_keys` | hash da chave, prefixo, último uso |
 | `events` | título, descrição, categoria, exclusivo |
-| `markets` | evento, resultado, regras, fonte, encerramento, estado, pausado, em revisão, resultado final, preço inicial/último, volume, taxas, limite de posição, recorrência |
+| `markets` | evento, resultado, regras, fonte, encerramento, estado, pausado, em revisão, resultado final, preço inicial/último, volume, taxas, limite de perda máxima, recorrência, preço justo do formador (`bot_fair`). A coluna antiga `position_limit` (em contratos) continua no banco, mas não é usada |
 | `orders` | usuário, mercado, lado, preço, quantidade, restante, parte coberta, garantia travada, tipo, estado |
 | `positions` | contratos e custo de Sim e de Não, lucro realizado, taxas pagas |
 | `trades` | taker, maker, lado do agressor, preço do Sim, quantidade, taxas |
@@ -236,7 +260,7 @@ palpita/
 | `combo_quotes` | cotações de combo (compra e venda), validade de 15 s, uso único |
 | `combos` | combos: pernas, contratos, preço, taxa, situação (aberto, acertou, errou, vendido) e pagamento |
 
-**Migrações:** v1→v2 recriou o banco (estrutura incompatível). **v3→v4 só acrescenta**: opções de ordem (validade, vencimento, só maker, só reduzir, custo máximo, id do cliente, autonegociação, cancelar ao pausar), taxa acumulada por ordem, motivo do cancelamento, limite por perda máxima, rendimento e combos. **v2→v3 também só acrescenta** colunas e tabelas, sem apagar nada: tipo de mercado, piso/teto/unidade, valor apurado, pagamento do Sim, bônus, redefinição de senha e favoritos. Também cria o mercado escalar de exemplo da Selic, uma única vez.
+**Migrações:** v1→v2 recriou o banco (estrutura incompatível). **v4→v5 só acrescenta** a coluna `bot_fair` (preço justo do formador). **v3→v4 só acrescenta**: opções de ordem (validade, vencimento, só maker, só reduzir, custo máximo, id do cliente, autonegociação, cancelar ao pausar), taxa acumulada por ordem, motivo do cancelamento, limite por perda máxima, rendimento e combos. **v2→v3 também só acrescenta** colunas e tabelas, sem apagar nada: tipo de mercado, piso/teto/unidade, valor apurado, pagamento do Sim, bônus, redefinição de senha e favoritos. Também cria o mercado escalar de exemplo da Selic, uma única vez.
 
 ### API
 | Método | Rota | Descrição |
@@ -319,6 +343,16 @@ palpita/
 
 ## 7. Testes realizados
 
+### v3.1 (15/12/2026): 42 testes automáticos, todos passando
+Os 37 da v3.0 (ajustados para encerrar o mercado antes de liquidar) e mais 5:
+- Mercado aberto não pode ser liquidado antes de encerrar
+- Mercado em revisão recusa ordens e volta a aceitar depois
+- Ordem no livro com taxa de maker de 1,75% trava 500¢ + 5¢ de taxa máxima, e o cancelamento devolve tudo
+- Combo acima do limite de perda máxima é recusado
+- Formador de mercado: com pouco volume, um negócio a 99¢ move o preço justo só 1¢; com volume normal, até 3¢; limitado entre 5¢ e 95¢
+
+Também testado: servidor com o robô ligado em banco novo, ofertas em 21 mercados e sem erros no registro.
+
 ### v3.0 (15/12/2026): 37 testes automáticos, todos passando
 Os 23 da v2.1 e mais 14:
 - Tudo ou nada: recusa sem alterar nada; executa quando há contratos suficientes
@@ -371,8 +405,11 @@ Testes da versão com formador automático (LMSR). Ver histórico.
 ## 8. Próximos passos
 
 Concluído na v2.1: ~~recuperação de senha~~, ~~bônus diário~~, ~~gráfico de profundidade e por período~~, ~~contratos escalares~~, ~~app instalável (PWA)~~.
+Concluído na v3.0: ~~tipos e opções de ordem da Kalshi~~, ~~taxa por ordem~~, ~~limite por perda máxima~~, ~~combos~~, ~~rendimento~~.
+Concluído na v3.1: ~~liquidar só depois de encerrar~~, ~~revisão bloqueia negociação~~, ~~reserva da taxa de maker~~, ~~proteções do formador de mercado~~, ~~limite de combos~~.
 
 **Dependem do dono** (precisam de conta, compra ou decisão dele):
+- [ ] **Repositório público:** hoje qualquer pessoa pode ver o código. Tornar privado é uma opção nas configurações do repositório no GitHub
 - [ ] **Domínio próprio** (ex.: palpita.com.br): comprar o domínio e depois apontar o DNS para o Railway
 - [ ] **E-mail automático de senha:** criar conta no Resend, verificar o domínio e colocar `RESEND_API_KEY` e `MAIL_FROM` no Railway
 - [ ] **Varredura de segurança StackHawk:** criar conta e fornecer a chave
@@ -381,7 +418,7 @@ Concluído na v2.1: ~~recuperação de senha~~, ~~bônus diário~~, ~~gráfico d
 - [ ] Frações de contrato e décimos de centavo (a Kalshi tem em alguns mercados; mudaria a unidade de todo o sistema)
 - [ ] WebSocket com livro completo para robôs de alta frequência (hoje: SSE + API REST)
 - [ ] Velas (candles) no gráfico
-- [ ] Fazer o robô formador usar mais de um preço de referência (hoje: último negócio)
+- [ ] Funcionalidades da Kalshi listadas na seção 2.10 (contestação de resultado, mercado anulado, grupos de ordens, ordens em lote, pausa geral)
 
 ---
 
@@ -391,9 +428,10 @@ Concluído na v2.1: ~~recuperação de senha~~, ~~bônus diário~~, ~~gráfico d
 |---|---|---|
 | 15/12/2026 | 1.0 | Plataforma inicial: login, mercados Sim/Não, preço automático (LMSR), carteira, ranking, admin. Publicada no Railway. |
 | 15/12/2026 | 1.0.1 | Documento mestre com endereço, deploy, comparação com a Kalshi e situação legal no Brasil |
-| 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
-| 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
+| 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
+| 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
+| 15/12/2026 | **3.1** | **Revisão das regras contra a Kalshi:** só liquida depois de encerrar; evento exclusivo recusa um segundo Sim; resultado em revisão bloqueia ordens; ordem no livro trava a taxa máxima de maker; limite de perda conta o custo real das ordens a mercado; formador de mercado com preço médio da última hora, passo máximo de 1¢ ou 3¢ e limite de estoque; limite de perda em combos; motivo nas ordens renovadas pelo robô; botões de liquidar só em mercado encerrado; documento corrigido (repositório público, testes, esquema, histórico) e lista do que a Kalshi tem e o Palpita não. Migração v4→v5 sem perda de dados. |
 
 ---
 

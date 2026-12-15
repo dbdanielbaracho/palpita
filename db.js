@@ -10,7 +10,7 @@ if (!connectionString) { console.error('DATABASE_URL não definida.'); process.e
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -264,6 +264,11 @@ CREATE INDEX IF NOT EXISTS idx_combos_user ON combos(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_orders_expiry ON orders(expires_at) WHERE status='open' AND expires_at IS NOT NULL;
 `;
 
+// v5: preço de referência próprio do robô formador (só acrescenta)
+const SCHEMA_V5 = `
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS bot_fair INT;                             -- preço justo usado pelo formador
+`;
+
 async function createEvent(e) {
   const ev = await pool.query(
     'INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
@@ -303,6 +308,7 @@ async function init() {
   await pool.query(SCHEMA);
   await pool.query(SCHEMA_V3);
   await pool.query(SCHEMA_V4);
+  await pool.query(SCHEMA_V5);
   if (current >= 2 && current < 3) {
     console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
     await createEvent(SCALAR_EXAMPLE);

@@ -16,6 +16,7 @@ const BOT_ENABLED = process.env.BOT_ENABLED !== 'false';
 const DAILY_BONUS = 5000; // 50 Fichas por dia
 const INTEREST_APY = Number(process.env.INTEREST_APY || 0.035);   // rendimento anual (Kalshi: 3,5% variável)
 const INTEREST_MIN_AVG = 25000;                                    // saldo médio mínimo no mês: 250 Fichas
+const COMBO_MAX_LOSS = 2500000;                                     // perda máxima por pessoa em combos com as mesmas pernas (25.000 Fichas)
 const COMBO_SPREAD = 0.05;                                         // margem do formador nas cotações de combo
 const COMBO_QUOTE_SECONDS = 15;
 const APP_URL = (process.env.APP_URL || '').replace(/\/$/, '');
@@ -253,7 +254,7 @@ function marketView(m, book) {
     id: m.id, event_id: m.event_id, title: m.title, rules: m.rules, source: m.source, close_at: m.close_at,
     status: marketStatus(m), paused: m.paused, under_review: m.under_review, outcome: m.outcome,
     chance: chance(m, bid, ask), last_price: m.last_price, bid, ask, volume: m.volume,
-    taker_fee_rate: m.taker_fee_rate, maker_fee_rate: m.maker_fee_rate, position_limit: m.position_limit, max_loss_limit: m.max_loss_limit,
+    taker_fee_rate: m.taker_fee_rate, maker_fee_rate: m.maker_fee_rate, max_loss_limit: m.max_loss_limit,
     recurrence: m.recurrence, settled_at: m.settled_at,
     kind: m.kind || 'binary', floor_value: m.floor_value, cap_value: m.cap_value, unit: m.unit || '',
     settle_value: m.settle_value, yes_payout: m.yes_payout,
@@ -513,7 +514,7 @@ async function validateLegs(rawLegs) {
   for (const l of legs) {
     const x = ch.get(l.market_id);
     if (!x) throw new HttpError(404, 'Mercado de uma das pernas não encontrado.');
-    if (x.view.status !== 'open' || x.m.paused) throw new HttpError(400, `"${x.m.title}" não está aberto para negociação.`);
+    if (x.view.status !== 'open' || x.m.paused || x.m.under_review) throw new HttpError(400, `"${x.m.title}" não está aberto para negociação.`);
     if (x.m.kind === 'scalar') throw new HttpError(400, 'Mercados escalares não entram em combos.');
     if (events.has(x.m.event_id)) throw new HttpError(400, 'Cada perna precisa ser de um evento diferente.');
     events.add(x.m.event_id);
@@ -522,6 +523,15 @@ async function validateLegs(rawLegs) {
   }
   return { legs, ch };
 }
+// Limite de perda máxima em combos com as mesmas pernas (decisão do Palpita: a Kalshi não publica o limite de combos).
+function legsKey(legs) { return legs.map(l => `${l.market_id}:${l.side}`).sort().join('|'); }
+async function checkComboLimit(db, userId, legs, addCost) {
+  const key = legsKey(legs);
+  const open = (await db.query(`SELECT legs, price, qty, fee FROM combos WHERE user_id=$1 AND status='open'`, [userId])).rows;
+  const used = open.filter(c => legsKey(c.legs) === key).reduce((s, c) => s + c.price * c.qty + c.fee, 0);
+  if (used + addCost > COMBO_MAX_LOSS)
+    throw new HttpError(400, `Limite de perda máxima neste combo: ${(COMBO_MAX_LOSS / 100).toLocaleString('pt-BR')} Fichas por pessoa.`);
+}
 app.post('/api/combos/quote', auth, wrap(async (req, res) => {
   const qty = int(req.body.qty);
   if (!qty || qty < 1 || qty > 100000) throw new HttpError(400, 'Quantidade inválida.');
@@ -529,6 +539,7 @@ app.post('/api/combos/quote', auth, wrap(async (req, res) => {
   const fair = comboFair(legs, ch);
   const price = Math.min(99, Math.max(1, Math.ceil(fair * 100 * (1 + COMBO_SPREAD) + 1)));
   const feeC = engine.fee(0.07, qty, price);
+  await checkComboLimit(pool, req.user.id, legs, price * qty + feeC);
   const id = crypto.randomBytes(12).toString('hex');
   const expires = new Date(Date.now() + COMBO_QUOTE_SECONDS * 1000);
   await pool.query(`INSERT INTO combo_quotes (id, user_id, side, legs, qty, price, fee, expires_at) VALUES ($1,$2,'BUY',$3,$4,$5,$6,$7)`,
@@ -558,9 +569,10 @@ app.post('/api/combos/accept', auth, wrap(async (req, res) => {
     await client.query('UPDATE combo_quotes SET used=TRUE WHERE id=$1', [q.id]);
     const botId = await bot.botId(pool);
     if (q.side === 'BUY') {
-      const ms = (await client.query('SELECT id, status, paused, close_at FROM markets WHERE id = ANY($1)', [q.legs.map(l => l.market_id)])).rows;
-      if (ms.length !== q.legs.length || ms.some(m => m.status !== 'open' || m.paused || new Date(m.close_at) <= new Date()))
+      const ms = (await client.query('SELECT id, status, paused, under_review, close_at FROM markets WHERE id = ANY($1)', [q.legs.map(l => l.market_id)])).rows;
+      if (ms.length !== q.legs.length || ms.some(m => m.status !== 'open' || m.paused || m.under_review || new Date(m.close_at) <= new Date()))
         throw new HttpError(400, 'Uma das pernas não está mais aberta. Monte o combo de novo.');
+      await checkComboLimit(client, req.user.id, q.legs, q.price * q.qty + q.fee);
       if (!(await engine.moveBalance(client, req.user.id, -(q.price * q.qty + q.fee)))) throw new HttpError(400, 'Saldo insuficiente para este combo.');
       if (!(await engine.moveBalance(client, botId, -((100 - q.price) * q.qty)))) throw new HttpError(400, 'O formador de mercado não pode cobrir este combo agora.');
       const c = (await client.query(`INSERT INTO combos (user_id, maker_id, legs, qty, price, fee) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
@@ -788,7 +800,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v3.0 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v3.1 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);
