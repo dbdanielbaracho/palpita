@@ -11,7 +11,7 @@
 |---|---|
 | **Nome** | Palpita (nome provisório) |
 | **O que é** | Plataforma de mercados de previsão que reproduz a **lógica de negócio da Kalshi** (livro de ofertas, ordens, taxas, eventos, liquidação), com marca e visual próprios |
-| **Versão atual** | **3.4** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
+| **Versão atual** | **3.5** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
 | **Moeda** | Somente **Fichas virtuais**: não podem ser compradas nem trocadas por dinheiro ou prêmios |
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (**público** hoje; tornar privado é decisão do dono, nas configurações do repositório no GitHub) |
@@ -99,7 +99,8 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 
 ### 2.8 Limites, ciclo de vida e resolução
 - **Limite de posição = perda máxima** (definição do livro de regras da Kalshi): padrão de **25.000 Fichas** por pessoa e por mercado, configurável. Conta o custo das posições + as garantias de ordens abertas + a nova ordem. Na ordem a mercado, conta o custo real de cada execução no preço do maker (não 99¢ por contrato), e a parte coberta por posição não conta.
-- **Estados do mercado** (ciclo de vida da Kalshi: ativo → encerrado → determinado → liquidado): `aberto` → `encerrado` → `liquidado`. **Só se liquida depois de encerrar**: o admin encerra (ou o horário encerra) e só então define o resultado.
+- **Estados do mercado** (ciclo de vida da Kalshi): `aberto` → `encerrado` → `determinado` → (`contestado` → `corrigido`) → `liquidado`; ou `anulado`. **Só se determina depois de encerrar**: o admin encerra (ou o horário encerra) e só então define o resultado.
+- **Determinado, contestação e correção (v3.5, como na Kalshi):** ao definir o resultado, o mercado fica `determinado` e começa o **prazo de liquidação** (padrão 60 minutos, escolhido pelo admin; 0 paga na hora). Durante o prazo, quem tem posição pode **contestar** com um motivo; o mercado fica `contestado` e o pagamento espera. O admin então **corrige** o resultado (fica `corrigido` e o prazo recomeça; as contestações contam como aceitas) ou **rejeita** a contestação (volta a `determinado` e o prazo recomeça). Ao fim do prazo sem contestação aberta, o agendador liquida e paga. O admin também pode pagar antes do fim do prazo. Em evento exclusivo, corrigir um resultado para Sim corrige para Não o que estava como Sim.
 - **Pausado:** negociação suspensa; só as ordens marcadas "cancelar ao pausar" são canceladas, as outras esperam (como na Kalshi).
 - **Mercado anulado (v3.4):** como a regra 2.8 da Kalshi permite devolver o que foi pago para entrar nos negócios, o admin pode anular um mercado (por exemplo, quando o evento é cancelado ou a fonte deixa de existir). Todas as ordens são canceladas (motivo "mercado anulado"); cada pessoa recebe de volta o custo das posições abertas mais as taxas pagas neste mercado; o lucro ou prejuízo de posições já fechadas antes da anulação continua. Combos com uma perna anulada são desfeitos e cada lado recebe o que colocou (decisão do Palpita: a Kalshi não documenta esse caso). As taxas devolvidas são Fichas criadas pela plataforma.
 - **Grupos de ordens (v3.3):** cada ordem pode entrar num grupo (`order_group_id`). O grupo tem um limite de contratos executados nos últimos 15 segundos (de 1 a 1.000.000). Se passar, o grupo dispara: todas as ordens abertas dele são canceladas (motivo "limite do grupo de ordens") e novas ordens no grupo são recusadas até o dono reiniciar. Baixar o limite para menos do que já executou na janela também dispara. É igual à Kalshi.
@@ -168,7 +169,7 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 **Funcionalidades da Kalshi que o Palpita ainda não tem** (lista para decidir depois; nada disso foi construído):
 | Kalshi | Situação no Palpita |
 |---|---|
-| Etapa **determinado** com prazo antes de liquidar, **contestação** e **correção** do resultado | O admin encerra e liquida direto; não há contestação nem correção |
+| Etapa **determinado** com prazo antes de liquidar, **contestação** e **correção** do resultado | **Feito na v3.5** |
 | Mercado **anulado** (devolve o dinheiro de todos) | **Feito na v3.4** |
 | **Grupos de ordens** (limite de contratos para um conjunto de ordens) | **Feito na v3.3** |
 | **Ordens em lote** (várias ordens em uma chamada da API) | **Feito na v3.2** (até 20 por chamada, cada uma com seu resultado) |
@@ -245,8 +246,9 @@ palpita/
 ### Banco de dados (criado/migrado automaticamente ao iniciar)
 | Tabela | Conteúdo |
 |---|---|
+| `disputes` | contestações de resultado (v7); `markets` ganhou `determined_at` e `settle_after` |
 | `order_groups`, `order_group_fills` | grupos de ordens e as execuções dos últimos 15 segundos (v6) |
-| `meta` | versão do esquema (atual: 6); também guarda a pausa geral (`trading_paused`, `trading_resume_at`) |
+| `meta` | versão do esquema (atual: 7); também guarda a pausa geral (`trading_paused`, `trading_resume_at`) |
 | `users` | nome, e-mail, hash da senha, saldo (centavos), admin, robô |
 | `api_keys` | hash da chave, prefixo, último uso |
 | `events` | título, descrição, categoria, exclusivo |
@@ -285,7 +287,10 @@ palpita/
 | GET/POST/DELETE | `/api/keys` | chaves de API |
 | GET | `/api/stream` | tempo real (SSE) |
 | POST | `/api/admin/events` | (admin) criar evento |
-| POST | `/api/admin/markets/:id/close`, `/pause`, `/review`, `/settle`, `/void` | (admin) ciclo de vida; `/void {reason}` anula o mercado |
+| POST | `/api/admin/markets/:id/close`, `/pause`, `/review`, `/settle`, `/void` | (admin) ciclo de vida; `/settle {outcome ou value, settlement_timer_seconds}` determina o resultado e abre o prazo; `/void {reason}` anula |
+| POST | `/api/admin/markets/:id/amend`, `/disputes/reject`, `/finalize` | (admin) corrigir o resultado, rejeitar contestação (o prazo recomeça), pagar agora |
+| GET | `/api/admin/disputes` | (admin) contestações abertas |
+| POST | `/api/markets/:id/disputes` | contestar o resultado `{reason}` (só quem tem posição, dentro do prazo) |
 | GET | `/api/admin/stats` | (admin) estatísticas |
 | POST | `/api/bonus` | pegar o bônus diário |
 | POST/DELETE | `/api/watchlist/:eventId` | favoritar / desfavoritar |
@@ -330,6 +335,7 @@ palpita/
 | `MAIL_FROM` | opcional; remetente do e-mail, ex.: `Palpita <nao-responda@seudominio.com>` (domínio verificado no Resend) |
 | `APP_URL` | opcional; endereço público usado nos links (padrão: o próprio endereço do site) |
 | `INTEREST_APY` | opcional; rendimento anual (padrão `0.035` = 3,5%) |
+| `SETTLEMENT_TIMER_SECONDS` | opcional; prazo de contestação padrão quando a chamada da API não informa (padrão `3600` = 1 hora) |
 
 > Nunca coloque valores secretos neste documento nem no código.
 
@@ -352,6 +358,9 @@ palpita/
 ---
 
 ## 7. Testes realizados
+
+### v3.5 (15/12/2026): 48 testes automáticos, todos passando
+Novos: resultado determinado não paga antes do prazo; só quem tem posição contesta, uma vez; com contestação aberta não paga; correção muda o resultado e aceita as contestações; rejeitar volta a determinado; evento exclusivo corrige o outro Sim. Teste manual: o agendador pagou sozinho um mercado com prazo de 1 segundo.
 
 ### v3.4 (15/12/2026): 46 testes automáticos, todos passando
 Novo: anular devolve exatamente o saldo de antes a quem comprou, vendeu e fez combo; cancela ordens; não deixa negociar nem anular de novo; só admin anula.
@@ -450,6 +459,7 @@ Concluído na v3.1: ~~liquidar só depois de encerrar~~, ~~revisão bloqueia neg
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 | 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
+| 15/12/2026 | **3.5** | **Determinado, contestação e correção, como na Kalshi:** o resultado definido pelo admin fica `determinado` com prazo de contestação (padrão 1 hora); quem tem posição contesta; o admin corrige (prazo recomeça) ou rejeita; ao fim do prazo o agendador paga. Botões no painel (pagar agora, corrigir, rejeitar), lista de contestações e formulário de contestação na página do mercado. Migração v6→v7 sem perda de dados. 48 testes. |
 | 15/12/2026 | **3.4** | **Mercado anulado, como na Kalshi (regra 2.8):** o admin anula um mercado; todas as ordens são canceladas, cada pessoa recebe de volta o custo das posições abertas e as taxas pagas nele, e combos com essa perna são desfeitos (cada lado recebe o que colocou). Aparece como "Anulado" no site e na carteira. 46 testes. |
 | 15/12/2026 | **3.3** | **Grupos de ordens, como na Kalshi:** limite de 1 a 1.000.000 contratos executados numa janela de 15 segundos; passou do limite, o grupo dispara, cancela todas as ordens abertas dele e recusa novas até ser reiniciado. Disparo manual, mudança de limite (abaixo do volume atual dispara) e exclusão. Ordem alterada continua no mesmo grupo. Migração v5→v6 sem perda de dados. 45 testes. |
 | 15/12/2026 | **3.2** | **Pausa geral e ordens em lote, como na Kalshi:** o admin pausa a negociação de toda a plataforma (cancela as ordens marcadas "cancelar ao pausar", bloqueia novas ordens, alterações, combos e o robô; cancelar continua livre; aviso no topo do site com o horário previsto de volta). Ordens em lote: até 20 ordens ou cancelamentos por chamada, cada um com seu resultado. 44 testes. |

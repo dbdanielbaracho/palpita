@@ -10,7 +10,7 @@ if (!connectionString) { console.error('DATABASE_URL não definida.'); process.e
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS markets (
   rules TEXT NOT NULL DEFAULT '',
   source TEXT NOT NULL DEFAULT '',                    -- fonte oficial de resolução
   close_at TIMESTAMPTZ NOT NULL,
-  status TEXT NOT NULL DEFAULT 'open',                -- open | closed | settled
+  status TEXT NOT NULL DEFAULT 'open',                -- open | closed | determined | disputed | amended | settled | voided
   paused BOOLEAN NOT NULL DEFAULT FALSE,
   under_review BOOLEAN NOT NULL DEFAULT FALSE,
   outcome TEXT,                                       -- YES | NO
@@ -286,6 +286,21 @@ CREATE INDEX IF NOT EXISTS order_group_fills_idx ON order_group_fills (group_id,
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_group_id INT REFERENCES order_groups(id) ON DELETE SET NULL;
 `;
 
+const SCHEMA_V7 = `
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS determined_at TIMESTAMPTZ;    -- quando o resultado foi determinado
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS settle_after TIMESTAMPTZ;     -- fim do prazo de contestação (pagamento)
+CREATE TABLE IF NOT EXISTS disputes (                     -- contestações de resultado (como na Kalshi)
+  id SERIAL PRIMARY KEY,
+  market_id INT NOT NULL REFERENCES markets(id) ON DELETE CASCADE,
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',                    -- open | upheld (resultado corrigido) | rejected
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  resolved_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS disputes_market_idx ON disputes (market_id, status);
+`;
+
 async function createEvent(e) {
   const ev = await pool.query(
     'INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
@@ -327,6 +342,7 @@ async function init() {
   await pool.query(SCHEMA_V4);
   await pool.query(SCHEMA_V5);
   await pool.query(SCHEMA_V6);
+  await pool.query(SCHEMA_V7);
   if (current >= 2 && current < 3) {
     console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
     await createEvent(SCALAR_EXAMPLE);

@@ -510,6 +510,135 @@ async function voidMarket(client, marketId, reason = '') {
   }
   return { refunded, people, combos: combos.length };
 }
+// ---------- Determinado → contestação → correção → liquidado (ciclo da Kalshi) ----------
+// O admin determina o resultado; começa o prazo de liquidação (settlement timer). Durante o prazo, quem tem posição
+// pode contestar. Contestado, o admin corrige (amended, o prazo recomeça) ou rejeita (volta a determinado, prazo recomeça).
+// Terminado o prazo sem contestação aberta, o mercado é liquidado e os vencedores recebem.
+const DEFAULT_TIMER = Number.isFinite(Number(process.env.SETTLEMENT_TIMER_SECONDS)) && process.env.SETTLEMENT_TIMER_SECONDS !== ''
+  ? Number(process.env.SETTLEMENT_TIMER_SECONDS) : 3600;
+const DETERMINED = ['determined', 'disputed', 'amended'];
+function timerOf(t) {
+  if (t === undefined || t === null || t === '') return DEFAULT_TIMER;
+  t = Number(t);
+  if (!Number.isInteger(t) || t < 0 || t > 30 * 86400) throw new TradeError('Prazo de liquidação inválido (0 a 30 dias, em segundos).');
+  return t;
+}
+function resultOf(m, outcome, value) {
+  if (m.kind === 'scalar') {
+    if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) throw new TradeError('Informe o valor apurado.');
+    value = Number(value);
+    const yesPay = scalarYesPayout(m, value);
+    return { outcome: yesPay >= 50 ? 'YES' : 'NO', yesPay, value };
+  }
+  if (outcome !== 'YES' && outcome !== 'NO') throw new TradeError('Resultado deve ser SIM ou NÃO.');
+  return { outcome, yesPay: outcome === 'YES' ? 100 : 0, value: null };
+}
+function resultText(m, r) {
+  return m.kind === 'scalar' ? `valor ${r.value}${m.unit} (Sim paga ${r.yesPay}¢)` : (r.outcome === 'YES' ? 'SIM' : 'NÃO');
+}
+async function notifyHolders(client, m, text) {
+  const { rows } = await client.query('SELECT user_id FROM positions WHERE market_id=$1 AND (yes_qty>0 OR no_qty>0)', [m.id]);
+  for (const p of rows) await notify(client, p.user_id, text, `#/mercado/${m.id}`);
+}
+async function exclusiveYesTaken(client, m) {
+  return (await client.query(
+    `SELECT 1 FROM markets mk JOIN events e ON e.id=mk.event_id
+     WHERE mk.event_id=$1 AND mk.id<>$2 AND e.mutually_exclusive AND mk.outcome='YES' AND mk.status IN ('settled','determined','disputed','amended')`,
+    [m.event_id, m.id])).rowCount > 0;
+}
+async function determineMarket(client, marketId, outcome, value = null, timer, cascade = true) {
+  await lock(client);
+  const m = await getMarket(client, marketId);
+  if (m.status === 'settled' || m.status === 'voided') throw new TradeError('Mercado já liquidado ou anulado.');
+  if (DETERMINED.includes(m.status)) throw new TradeError('O resultado já foi determinado. Use "corrigir" para mudar.');
+  if (cascade && m.status === 'open' && new Date(m.close_at) > new Date())
+    throw new TradeError('Encerre o mercado antes de liquidar: o resultado só é definido depois do encerramento.');
+  const t = timerOf(timer);
+  const r = resultOf(m, outcome, value);
+  if (cascade && m.kind !== 'scalar' && r.outcome === 'YES' && await exclusiveYesTaken(client, m))
+    throw new TradeError('Evento exclusivo: outro resultado já foi determinado como SIM.');
+  await cancelAllOrders(client, marketId, 'market_closed');
+  await client.query(`UPDATE markets SET status='determined', outcome=$2, yes_payout=$3, settle_value=$4, last_price=$3, under_review=FALSE,
+    determined_at=NOW(), settle_after=NOW() + make_interval(secs => $5) WHERE id=$1`, [marketId, r.outcome, r.yesPay, r.value, t]);
+  if (t > 0) await notifyHolders(client, m, `Resultado determinado em "${m.title}": ${resultText(m, r)}. O pagamento sai ao fim do prazo de contestação.`);
+  let cascaded = 0;
+  if (cascade && m.kind !== 'scalar' && r.outcome === 'YES') {
+    const ev = (await client.query('SELECT mutually_exclusive FROM events WHERE id=$1', [m.event_id])).rows[0];
+    if (ev.mutually_exclusive) {
+      const others = (await client.query(`SELECT id FROM markets WHERE event_id=$1 AND id<>$2 AND status NOT IN ('settled','voided','determined','disputed','amended')`, [m.event_id, marketId])).rows;
+      for (const o of others) { await determineMarket(client, o.id, 'NO', null, t, false); cascaded++; }
+    }
+  }
+  const out = { determined: true, yesPay: r.yesPay, outcome: r.outcome, cascaded, settle_after: new Date(Date.now() + t * 1000).toISOString(), winners: 0, paid: 0, combos: 0, finalized: false };
+  if (t === 0) Object.assign(out, await finalizeMarket(client, marketId), { finalized: true, cascaded });
+  return out;
+}
+async function finalizeMarket(client, marketId) {
+  await lock(client);
+  const m = await getMarket(client, marketId);
+  if (m.status === 'disputed') throw new TradeError('Há contestação aberta: corrija ou rejeite antes de liquidar.');
+  if (m.status !== 'determined' && m.status !== 'amended') throw new TradeError('Este mercado não tem resultado determinado aguardando pagamento.');
+  return settleMarket(client, marketId, m.outcome, false, m.kind === 'scalar' ? Number(m.settle_value) : null);
+}
+async function disputeMarket(client, marketId, userId, reason) {
+  await lock(client);
+  const m = await getMarket(client, marketId);
+  reason = String(reason || '').trim().slice(0, 500);
+  if (m.status !== 'determined' && m.status !== 'amended' && m.status !== 'disputed') throw new TradeError('Só dá para contestar um resultado determinado que ainda não foi pago.');
+  if (m.status !== 'disputed' && new Date(m.settle_after) <= new Date()) throw new TradeError('O prazo de contestação terminou.');
+  if (reason.length < 5) throw new TradeError('Explique o motivo da contestação.');
+  const pos = (await client.query('SELECT 1 FROM positions WHERE market_id=$1 AND user_id=$2 AND (yes_qty>0 OR no_qty>0)', [marketId, userId])).rowCount;
+  if (!pos) throw new TradeError('Só quem tem posição neste mercado pode contestar.');
+  if ((await client.query(`SELECT 1 FROM disputes WHERE market_id=$1 AND user_id=$2 AND status='open'`, [marketId, userId])).rowCount)
+    throw new TradeError('Você já tem uma contestação aberta neste mercado.');
+  const d = (await client.query('INSERT INTO disputes (market_id, user_id, reason) VALUES ($1,$2,$3) RETURNING id', [marketId, userId, reason])).rows[0];
+  await client.query(`UPDATE markets SET status='disputed' WHERE id=$1`, [marketId]);
+  const admins = (await client.query('SELECT id FROM users WHERE is_admin')).rows;
+  for (const a of admins) await notify(client, a.id, `Contestação no resultado de "${m.title}": ${reason}`, '#/admin');
+  return { disputeId: d.id, status: 'disputed' };
+}
+async function amendMarket(client, marketId, outcome, value = null, timer, cascade = true) {
+  await lock(client);
+  const m = await getMarket(client, marketId);
+  if (!DETERMINED.includes(m.status)) throw new TradeError('Só dá para corrigir um resultado determinado que ainda não foi pago.');
+  const t = timerOf(timer);
+  const r = resultOf(m, outcome, value);
+  await client.query(`UPDATE markets SET status='amended', outcome=$2, yes_payout=$3, settle_value=$4, last_price=$3,
+    settle_after=NOW() + make_interval(secs => $5) WHERE id=$1`, [marketId, r.outcome, r.yesPay, r.value, t]);
+  await client.query(`UPDATE disputes SET status='upheld', resolved_at=NOW() WHERE market_id=$1 AND status='open'`, [marketId]);
+  if (t > 0) await notifyHolders(client, m, `Resultado corrigido em "${m.title}": agora é ${resultText(m, r)}. O prazo de contestação recomeçou.`);
+  let cascaded = 0;
+  if (cascade && m.kind !== 'scalar' && r.outcome === 'YES') {
+    // Evento exclusivo: corrigir um resultado para Sim corrige para Não o que estava como Sim
+    const others = (await client.query(
+      `SELECT mk.id FROM markets mk JOIN events e ON e.id=mk.event_id WHERE mk.event_id=$1 AND mk.id<>$2 AND e.mutually_exclusive
+       AND mk.outcome='YES' AND mk.status IN ('determined','disputed','amended')`, [m.event_id, marketId])).rows;
+    for (const o of others) { await amendMarket(client, o.id, 'NO', null, t, false); cascaded++; }
+    if ((await client.query(`SELECT 1 FROM markets mk JOIN events e ON e.id=mk.event_id WHERE mk.event_id=$1 AND mk.id<>$2
+         AND e.mutually_exclusive AND mk.outcome='YES' AND mk.status='settled'`, [m.event_id, marketId])).rowCount)
+      throw new TradeError('Evento exclusivo: outro resultado já foi pago como SIM.');
+  }
+  const out = { amended: true, yesPay: r.yesPay, outcome: r.outcome, cascaded, winners: 0, paid: 0, finalized: false };
+  if (t === 0) Object.assign(out, await finalizeMarket(client, marketId), { finalized: true, cascaded });
+  return out;
+}
+async function rejectDisputes(client, marketId, timer) {
+  await lock(client);
+  const m = await getMarket(client, marketId);
+  if (m.status !== 'disputed') throw new TradeError('Não há contestação aberta neste mercado.');
+  const t = timerOf(timer);
+  const ds = (await client.query(`UPDATE disputes SET status='rejected', resolved_at=NOW() WHERE market_id=$1 AND status='open' RETURNING user_id`, [marketId])).rows;
+  await client.query(`UPDATE markets SET status='determined', settle_after=NOW() + make_interval(secs => $2) WHERE id=$1`, [marketId, t]);
+  for (const d of ds) await notify(client, d.user_id, `Sua contestação em "${m.title}" foi analisada e o resultado foi mantido.`, `#/mercado/${marketId}`);
+  if (t === 0) return { rejected: ds.length, ...(await finalizeMarket(client, marketId)), finalized: true };
+  return { rejected: ds.length, finalized: false };
+}
+async function finalizeDue(client) {
+  const due = (await client.query(`SELECT id FROM markets WHERE status IN ('determined','amended') AND settle_after <= NOW() ORDER BY id`)).rows;
+  for (const d of due) await finalizeMarket(client, d.id);
+  return due.length;
+}
+
 async function closeMarket(client, marketId) {
   await lock(client);
   const m = await getMarket(client, marketId);
@@ -534,7 +663,7 @@ function scalarYesPayout(m, value) {
 async function settleMarket(client, marketId, outcome, cascade = true, value = null) {
   await lock(client);
   const m = await getMarket(client, marketId);
-  if (m.status === 'settled') throw new TradeError('Mercado já liquidado.');
+  if (m.status === 'settled' || m.status === 'voided') throw new TradeError('Mercado já liquidado ou anulado.');
   // Como na Kalshi: o resultado só é definido depois que o mercado encerra (ativo → encerrado → determinado → liquidado).
   // A cascata de um evento exclusivo (cascade = false) encerra os outros resultados junto.
   if (cascade && m.status === 'open' && new Date(m.close_at) > new Date())
@@ -570,6 +699,7 @@ async function settleMarket(client, marketId, outcome, cascade = true, value = n
       [p.user_id, marketId, outcome, p.yes_qty, p.no_qty, payout]);
     await notify(client, p.user_id, `"${m.title}" foi liquidado ${desc}. Você recebeu ${(payout / 100).toFixed(2)} Fichas.`, `#/mercado/${marketId}`);
   }
+  await client.query(`UPDATE disputes SET status='rejected', resolved_at=NOW() WHERE market_id=$1 AND status='open'`, [marketId]);
   await client.query(`UPDATE markets SET status='settled', outcome=$2, under_review=FALSE, settled_at=NOW(), last_price=$3,
     yes_payout=$3, settle_value=$4 WHERE id=$1`, [marketId, outcome, yesPay, value]);
   await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [marketId, yesPay]);
@@ -641,4 +771,4 @@ async function quote(db, { userId, marketId, side, price, qty, type }) {
     total: cost + fees + restingCollateral, payoutIfWin: (filled + resting) * 100 };
 }
 
-module.exports = { voidMarket, orderGroupAction, orderGroupView, exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };
+module.exports = { determineMarket, finalizeMarket, disputeMarket, amendMarket, rejectDisputes, finalizeDue, voidMarket, orderGroupAction, orderGroupView, exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };

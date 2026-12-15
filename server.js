@@ -236,7 +236,7 @@ function marketStatus(m) {
   return m.status;
 }
 function chance(m, bid, ask) {
-  if (m.status === 'settled') return m.yes_payout ?? (m.outcome === 'YES' ? 100 : 0);
+  if (['settled', 'determined', 'disputed', 'amended'].includes(m.status)) return m.yes_payout ?? (m.outcome === 'YES' ? 100 : 0);
   if (bid != null && ask != null && ask - bid <= 10) return Math.round((bid + ask) / 2);
   return m.last_price ?? m.initial_price;
 }
@@ -258,7 +258,7 @@ function marketView(m, book) {
     taker_fee_rate: m.taker_fee_rate, maker_fee_rate: m.maker_fee_rate, max_loss_limit: m.max_loss_limit,
     recurrence: m.recurrence, settled_at: m.settled_at,
     kind: m.kind || 'binary', floor_value: m.floor_value, cap_value: m.cap_value, unit: m.unit || '',
-    settle_value: m.settle_value, yes_payout: m.yes_payout,
+    settle_value: m.settle_value, yes_payout: m.yes_payout, determined_at: m.determined_at, settle_after: m.settle_after,
   };
 }
 
@@ -791,11 +791,39 @@ app.post('/api/admin/markets/:id/void', auth, adminOnly, wrap(async (req, res) =
 }));
 app.post('/api/admin/markets/:id/settle', auth, adminOnly, wrap(async (req, res) => {
   const id = int(req.params.id);
-  const outcome = req.body.outcome === 'YES' ? 'YES' : req.body.outcome === 'NO' ? 'NO' : null;
-  const value = req.body.value !== undefined && req.body.value !== '' ? Number(req.body.value) : null;
-  if (!outcome && value === null) throw new HttpError(400, 'Escolha SIM ou NÃO (ou informe o valor apurado, se for escalar).');
-  const r = await tx(client => engine.settleMarket(client, id, outcome, true, value));
+  const { outcome, value } = resultBody(req.body);
+  // Como na Kalshi: determina o resultado e abre o prazo de contestação; paga ao fim do prazo (0 = paga na hora)
+  const r = await tx(client => engine.determineMarket(client, id, outcome, value, req.body.settlement_timer_seconds));
   broadcast({ type: 'events' }); res.json({ ok: true, ...r });
+}));
+function resultBody(b) {
+  const outcome = b.outcome === 'YES' ? 'YES' : b.outcome === 'NO' ? 'NO' : null;
+  const value = b.value !== undefined && b.value !== '' && b.value !== null ? Number(b.value) : null;
+  if (!outcome && value === null) throw new HttpError(400, 'Escolha SIM ou NÃO (ou informe o valor apurado, se for escalar).');
+  return { outcome, value };
+}
+app.post('/api/admin/markets/:id/amend', auth, adminOnly, wrap(async (req, res) => {
+  const { outcome, value } = resultBody(req.body);
+  const r = await tx(client => engine.amendMarket(client, int(req.params.id), outcome, value, req.body.settlement_timer_seconds));
+  broadcast({ type: 'events' }); res.json({ ok: true, ...r });
+}));
+app.post('/api/admin/markets/:id/disputes/reject', auth, adminOnly, wrap(async (req, res) => {
+  const r = await tx(client => engine.rejectDisputes(client, int(req.params.id), req.body.settlement_timer_seconds));
+  broadcast({ type: 'events' }); res.json({ ok: true, ...r });
+}));
+app.post('/api/admin/markets/:id/finalize', auth, adminOnly, wrap(async (req, res) => {
+  const r = await tx(client => engine.finalizeMarket(client, int(req.params.id)));
+  broadcast({ type: 'events' }); res.json({ ok: true, ...r });
+}));
+app.get('/api/admin/disputes', auth, adminOnly, wrap(async (req, res) => {
+  const { rows } = await pool.query(`SELECT d.id, d.market_id, d.reason, d.status, d.created_at, u.name, m.title, e.title AS event_title
+    FROM disputes d JOIN users u ON u.id=d.user_id JOIN markets m ON m.id=d.market_id JOIN events e ON e.id=m.event_id
+    WHERE d.status='open' ORDER BY d.id`);
+  res.json(rows);
+}));
+app.post('/api/markets/:id/disputes', auth, wrap(async (req, res) => {
+  const r = await tx(client => engine.disputeMarket(client, int(req.params.id), req.user.id, req.body.reason));
+  broadcast({ type: 'market', id: int(req.params.id) }); res.json({ ok: true, ...r });
 }));
 app.get('/api/admin/users', auth, adminOnly, wrap(async (req, res) => {
   const q = '%' + String(req.query.q || '').trim().toLowerCase() + '%';
@@ -842,6 +870,12 @@ async function scheduler() {
     for (const mid of new Set(exp.map(o => o.market_id))) broadcast({ type: 'market', id: mid });
     // 0b) Rendimento diário (APY)
     await interestCatchUp();
+    // 0c) Fim do prazo de contestação: liquida e paga (como na Kalshi)
+    const toPay = (await pool.query(`SELECT id FROM markets WHERE status IN ('determined','amended') AND settle_after <= NOW() ORDER BY id`)).rows;
+    for (const m of toPay) {
+      try { await tx(client => engine.finalizeMarket(client, m.id)); broadcast({ type: 'events' }); }
+      catch (e) { console.error('Erro ao liquidar mercado', m.id, e.message); }
+    }
     // 1) Encerramento automático no horário
     const due = (await pool.query(`SELECT * FROM markets WHERE status='open' AND close_at <= NOW()`)).rows;
     for (const m of due) {
@@ -874,7 +908,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v3.4 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v3.5 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

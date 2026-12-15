@@ -100,6 +100,8 @@ function connectStream() {
 function statusBadge(m) {
   if (m.status === 'settled' && isScalar(m)) return `<span class="badge">Apurado: ${fmtVal(m, m.settle_value)} · Sim pagou ${m.yes_payout}¢</span>`;
   if (m.status === 'settled') return `<span class="badge badge-${m.outcome === 'YES' ? 'yes' : 'no'}">Resultado: ${sideLbl(m.outcome)}</span>`;
+  if (m.status === 'determined' || m.status === 'amended') return `<span class="badge badge-warn">${m.status === 'amended' ? 'Resultado corrigido' : 'Resultado determinado'}: ${isScalar(m) ? fmtVal(m, m.settle_value) : sideLbl(m.outcome)} · paga ${fmtDate(m.settle_after)}</span>`;
+  if (m.status === 'disputed') return `<span class="badge badge-warn">Resultado contestado (${isScalar(m) ? fmtVal(m, m.settle_value) : sideLbl(m.outcome)}): em análise</span>`;
   if (m.status === 'voided') return '<span class="badge">Anulado: dinheiro devolvido</span>';
   if (m.under_review) return '<span class="badge badge-warn">Resultado em revisão</span>';
   if (m.status === 'closed') return '<span class="badge">Encerrado</span>';
@@ -367,10 +369,22 @@ async function pageMarket(id, params) {
       ${pos.no_qty ? `<div class="kv"><span>Não</span><b>${nf(pos.no_qty, 0)} contratos · custo médio ${nf(pos.no_cost / pos.no_qty, 1)}¢</b></div>` : ''}
       <div class="kv"><span>Lucro realizado</span><b class="${cls(pos.realized)}">${SF(pos.realized)}</b></div></div>` : '';
     if (m.status !== 'open' || m.paused) {
-      panel.innerHTML = `<h2>${m.paused ? 'Negociação pausada' : 'Negociação encerrada'}</h2><p class="sub">${m.status === 'voided'
+      const det = ['determined', 'amended', 'disputed'].includes(m.status);
+      const canDispute = pos && (m.status === 'determined' || m.status === 'amended') && new Date(m.settle_after) > new Date();
+      panel.innerHTML = `<h2>${m.paused ? 'Negociação pausada' : 'Negociação encerrada'}</h2><p class="sub">${det
+        ? `Resultado ${m.status === 'amended' ? 'corrigido' : 'determinado'}: <b>${isScalar(m) ? fmtVal(m, m.settle_value) : sideLbl(m.outcome)}</b>. ${m.status === 'disputed'
+          ? 'Há uma contestação em análise; o pagamento espera a decisão.' : `O pagamento sai em ${fmtDate(m.settle_after)}, se ninguém contestar.`}`
+        : m.status === 'voided'
         ? 'Este mercado foi <b>anulado</b>. Todos receberam de volta o que pagaram nas posições abertas e as taxas.' : m.status === 'settled'
         ? (isScalar(m) ? `Valor apurado: <b>${fmtVal(m, m.settle_value)}</b>. Cada Sim pagou ${m.yes_payout}¢ e cada Não pagou ${100 - m.yes_payout}¢.` : `Resultado: <b>${sideLbl(m.outcome)}</b>. Os contratos vencedores já foram pagos.`)
-        : m.under_review ? 'O resultado está em revisão pela administração.' : m.paused ? 'A administração pausou temporariamente este mercado.' : 'Aguardando a definição do resultado.'}</p>${posHtml}`;
+        : m.under_review ? 'O resultado está em revisão pela administração.' : m.paused ? 'A administração pausou temporariamente este mercado.' : 'Aguardando a definição do resultado.'}</p>${posHtml}
+        ${canDispute ? `<div class="section"><h2>Contestar o resultado</h2><p class="sub">Se você acha que o resultado está errado, explique com base na fonte oficial. A administração analisa antes de pagar.</p>
+          <textarea id="dispReason" rows="3" maxlength="500" placeholder="Ex.: a fonte oficial publicou outro valor"></textarea>
+          <button class="btn btn-primary" id="dispBtn">Enviar contestação</button></div>` : ''}`;
+      if (canDispute) $('#dispBtn').onclick = async () => {
+        try { await api(`/markets/${m.id}/disputes`, { method: 'POST', body: { reason: $('#dispReason').value } }); toast('Contestação enviada. O pagamento espera a análise.'); current?.refresh?.(); }
+        catch (e) { toast(e.message); }
+      };
       return;
     }
     if (!me) {
@@ -695,7 +709,7 @@ function pageReset(params) {
 async function pageAdmin() {
   if (!me?.is_admin) { app.innerHTML = '<div class="empty">Apenas administradores.</div>'; return; }
   const render = async () => {
-    const [events, stats, users] = await Promise.all([api('/events'), api('/admin/stats'), api('/admin/users')]);
+    const [events, stats, users, disputes] = await Promise.all([api('/events'), api('/admin/stats'), api('/admin/users'), api('/admin/disputes')]);
     const inAWeek = new Date(Date.now() + 7 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
     app.innerHTML = `
       <h1>Painel do administrador</h1>
@@ -740,11 +754,18 @@ async function pageAdmin() {
           <div class="err" id="adminErr"></div>
         </form>
       </div>
-      <div class="card section"><h2>Mercados</h2><div class="table-wrap"><table>
+      ${disputes.length ? `<div class="card section"><h2>Contestações abertas</h2>${disputes.map(d => `<div class="kv"><span><a class="link" href="#/mercado/${d.market_id}">${esc(d.event_title)}${d.title !== d.event_title ? ' — ' + esc(d.title) : ''}</a> · ${esc(d.name)}</span><b>${esc(d.reason)}</b></div>`).join('')}</div>` : ''}
+      <div class="card section"><h2>Mercados</h2>
+        <div class="form-grid"><div><label for="stimer">Prazo de contestação antes de pagar (minutos; 0 = paga na hora)</label><input id="stimer" type="number" min="0" value="60"></div></div>
+        <div class="table-wrap"><table>
         <thead><tr><th>Mercado</th><th>Situação</th><th class="num">Chance</th><th>Ações</th></tr></thead><tbody>
         ${events.flatMap(e => e.markets.map(m => `<tr><td><a href="#/mercado/${m.id}" class="link">${esc(e.title)}${e.markets.length > 1 ? ' — ' + esc(m.title) : ''}</a></td>
           <td>${statusBadge(m)}</td><td class="num">${m.chance}%</td>
-          <td>${m.status === 'settled' || m.status === 'voided' ? '—' : `<div class="admin-row">
+          <td>${m.status === 'settled' || m.status === 'voided' ? '—' : ['determined', 'amended', 'disputed'].includes(m.status) ? `<div class="admin-row">
+            ${m.status !== 'disputed' ? `<button class="btn btn-primary" data-act="finalize" data-id="${m.id}">Pagar agora</button>` : `<button class="btn btn-ghost" data-act="reject" data-id="${m.id}">Rejeitar contestação</button>`}
+            ${isScalar(m) ? `<input class="sv" type="number" step="any" placeholder="Valor correto" data-sv="${m.id}"><button class="btn btn-ghost" data-act="amend" data-scalar="1" data-id="${m.id}">Corrigir</button>`
+              : `<button class="btn btn-ghost" data-act="amend" data-out="${m.outcome === 'YES' ? 'NO' : 'YES'}" data-id="${m.id}">Corrigir para ${m.outcome === 'YES' ? 'Não' : 'Sim'}</button>`}
+            <button class="btn btn-ghost" data-act="void" data-id="${m.id}">Anular</button></div>` : `<div class="admin-row">
             ${m.status === 'open' ? `<button class="btn btn-ghost" data-act="close" data-id="${m.id}">Encerrar</button>
               <button class="btn btn-ghost" data-act="pause" data-v="${m.paused ? 0 : 1}" data-id="${m.id}">${m.paused ? 'Retomar' : 'Pausar'}</button>` : ''}
             <button class="btn btn-ghost" data-act="review" data-v="${m.under_review ? 0 : 1}" data-id="${m.id}">${m.under_review ? 'Tirar de revisão' : 'Em revisão'}</button>
@@ -809,18 +830,28 @@ async function pageAdmin() {
       b.onclick = async () => {
         const id = b.dataset.id, act = b.dataset.act;
         if (act === 'settle' && b.dataset.scalar && $(`[data-sv="${id}"]`).value === '') { toast('Informe o valor apurado.'); return; }
-        if ((act === 'settle' || act === 'close' || act === 'void') && !armed) {
+        if ((act === 'settle' || act === 'amend') && b.dataset.scalar && $(`[data-sv="${id}"]`).value === '') { toast('Informe o valor.'); return; }
+        if (['settle', 'close', 'void', 'amend', 'finalize', 'reject'].includes(act) && !armed) {
           armed = true; const old = b.textContent; b.textContent = 'Confirmar?'; setTimeout(() => { armed = false; b.textContent = old; }, 3000); return;
         }
         try {
           if (act === 'close') await api(`/admin/markets/${id}/close`, { method: 'POST' });
+          const timer = Math.round(Math.max(0, Number($('#stimer')?.value ?? 60)) * 60);
+          if (act === 'finalize') { const r = await api(`/admin/markets/${id}/finalize`, { method: 'POST' }); toast(`Pago. ${r.winners} pessoa(s) receberam ${F(r.paid)} Fichas.`); }
+          if (act === 'reject') { await api(`/admin/markets/${id}/disputes/reject`, { method: 'POST', body: { settlement_timer_seconds: timer } }); toast('Contestação rejeitada. O prazo recomeçou.'); }
+          if (act === 'amend') {
+            const body = b.dataset.scalar ? { value: $(`[data-sv="${id}"]`).value } : { outcome: b.dataset.out };
+            const r = await api(`/admin/markets/${id}/amend`, { method: 'POST', body: { ...body, settlement_timer_seconds: timer } });
+            toast(r.finalized ? `Resultado corrigido e pago.` : 'Resultado corrigido. O prazo de contestação recomeçou.');
+          }
           if (act === 'void') { const r = await api(`/admin/markets/${id}/void`, { method: 'POST' }); toast(`Mercado anulado. ${r.people} pessoa(s) receberam de volta ${F(r.refunded)} Fichas.`); }
           if (act === 'pause') await api(`/admin/markets/${id}/pause`, { method: 'POST', body: { paused: b.dataset.v === '1' } });
           if (act === 'review') await api(`/admin/markets/${id}/review`, { method: 'POST', body: { under_review: b.dataset.v === '1' } });
           if (act === 'settle') {
             const body = b.dataset.scalar ? { value: $(`[data-sv="${id}"]`).value } : { outcome: b.dataset.out };
-            const r = await api(`/admin/markets/${id}/settle`, { method: 'POST', body });
-            toast(`Liquidado${b.dataset.scalar ? ` (Sim paga ${r.yesPay}¢)` : ''}. ${r.winners} pessoa(s) receberam ${F(r.paid)} Fichas${r.cascaded ? `; ${r.cascaded} outro(s) resultado(s) liquidado(s) como Não` : ''}.`); }
+            const r = await api(`/admin/markets/${id}/settle`, { method: 'POST', body: { ...body, settlement_timer_seconds: timer } });
+            if (!r.finalized) toast(`Resultado determinado${r.cascaded ? ` (e ${r.cascaded} outro(s) como Não)` : ''}. O pagamento sai em ${fmtDate(r.settle_after)}, se ninguém contestar.`);
+            else toast(`Liquidado${b.dataset.scalar ? ` (Sim paga ${r.yesPay}¢)` : ''}. ${r.winners} pessoa(s) receberam ${F(r.paid)} Fichas${r.cascaded ? `; ${r.cascaded} outro(s) resultado(s) liquidado(s) como Não` : ''}.`); }
           await refreshMe(); render();
         } catch (e) { toast(e.message); }
       };

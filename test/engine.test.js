@@ -19,7 +19,7 @@ function client() {
 const A = client(), B = client(), C = client();
 const bal = async c => (await c('/me')).user.balance;
 // Como na Kalshi, o resultado só é definido depois do encerramento: encerra e então liquida.
-const settle = async (id, body) => { await A(`/admin/markets/${id}/close`, 'POST'); return A(`/admin/markets/${id}/settle`, 'POST', body); };
+const settle = async (id, body) => { await A(`/admin/markets/${id}/close`, 'POST'); return A(`/admin/markets/${id}/settle`, 'POST', { settlement_timer_seconds: 0, ...body }); };
 const M = 5; // IPCA (mercado Sim/Não)
 
 test('cadastro e saldo inicial', async () => {
@@ -511,4 +511,56 @@ test('mercado anulado: devolve o custo das posições abertas e as taxas, cancel
   assert.equal((await B('/orders?status=cancelled'))._data.find(o => o.id === resting.orderId).cancel_reason, 'market_voided');
   assert.equal((await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 30, qty: 1 })).status, 400);
   assert.equal((await A(`/admin/markets/${m}/void`, 'POST')).status, 400);
+});
+
+test('determinado → contestação → correção → liquidado (ciclo da Kalshi)', async () => {
+  const m = await freshMarket('Contestação v35?');
+  await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 50, qty: 4 });
+  await C('/orders', 'POST', { marketId: m, side: 'NO', action: 'BUY', type: 'limit', price: 50, qty: 4 });
+  await A(`/admin/markets/${m}/close`, 'POST');
+  const b0 = await bal(B), c0 = await bal(C);
+  const d = await A(`/admin/markets/${m}/settle`, 'POST', { outcome: 'YES', settlement_timer_seconds: 3600 });
+  assert.equal(d.finalized, false);
+  let mk = (await B(`/markets/${m}`))._data.market;
+  assert.equal(mk.status, 'determined'); assert.equal(mk.outcome, 'YES'); assert.ok(mk.settle_after);
+  assert.equal(await bal(B), b0); // ainda não pagou: espera o prazo de contestação
+  assert.equal((await A(`/markets/${m}/disputes`, 'POST', { reason: 'Não tenho posição' })).status, 400);
+  assert.equal((await C(`/markets/${m}/disputes`, 'POST', { reason: 'A fonte oficial deu Não' })).ok, true);
+  assert.equal((await C(`/markets/${m}/disputes`, 'POST', { reason: 'De novo' })).status, 400);
+  assert.equal((await B(`/markets/${m}`))._data.market.status, 'disputed');
+  assert.equal((await A('/admin/disputes'))._data.filter(x => x.market_id === m).length, 1);
+  assert.equal((await A(`/admin/markets/${m}/finalize`, 'POST')).status, 400); // com contestação aberta não paga
+  const am = await A(`/admin/markets/${m}/amend`, 'POST', { outcome: 'NO', settlement_timer_seconds: 3600 });
+  assert.equal(am.amended, true);
+  mk = (await B(`/markets/${m}`))._data.market;
+  assert.equal(mk.status, 'amended'); assert.equal(mk.outcome, 'NO');
+  assert.equal((await A('/admin/disputes'))._data.filter(x => x.market_id === m).length, 0);
+  assert.equal((await A(`/admin/markets/${m}/disputes/reject`, 'POST')).status, 400);
+  const f = await A(`/admin/markets/${m}/finalize`, 'POST');
+  assert.equal(f.ok, true);
+  assert.equal((await B(`/markets/${m}`))._data.market.status, 'settled');
+  assert.equal(await bal(C), c0 + 400); assert.equal(await bal(B), b0);
+  assert.equal((await C(`/markets/${m}/disputes`, 'POST', { reason: 'Depois de pago' })).status, 400);
+});
+
+test('contestação rejeitada volta a determinado; correção para Sim em evento exclusivo corrige o outro Sim', async () => {
+  const r = await A('/admin/events', 'POST', { title: 'Exclusivo correção v35?', category: 'Esportes', close_at: new Date(Date.now() + 864e5).toISOString(),
+    outcomes: [{ title: 'Time A', price: 50 }, { title: 'Time B', price: 50 }], mutually_exclusive: true });
+  const ms = (await A(`/events/${r.id}`))._data.markets;
+  const [a, b] = [ms.find(x => x.title === 'Time A').id, ms.find(x => x.title === 'Time B').id];
+  await B('/orders', 'POST', { marketId: a, side: 'YES', action: 'BUY', type: 'limit', price: 50, qty: 1 });
+  await C('/orders', 'POST', { marketId: a, side: 'NO', action: 'BUY', type: 'limit', price: 50, qty: 1 });
+  await A(`/admin/markets/${a}/close`, 'POST'); await A(`/admin/markets/${b}/close`, 'POST');
+  const d = await A(`/admin/markets/${a}/settle`, 'POST', { outcome: 'YES', settlement_timer_seconds: 3600 });
+  assert.equal(d.cascaded, 1);
+  assert.equal((await A(`/markets/${b}`))._data.market.status, 'determined');
+  await C(`/markets/${a}/disputes`, 'POST', { reason: 'Quem venceu foi o Time B' });
+  assert.equal((await A(`/admin/markets/${a}/disputes/reject`, 'POST', { settlement_timer_seconds: 3600 })).rejected, 1);
+  assert.equal((await A(`/markets/${a}`))._data.market.status, 'determined');
+  const am = await A(`/admin/markets/${b}/amend`, 'POST', { outcome: 'YES', settlement_timer_seconds: 0 });
+  assert.equal(am.cascaded, 1); assert.equal(am.finalized, true);
+  assert.equal((await A(`/markets/${a}`))._data.market.outcome, 'NO');
+  assert.equal((await A(`/markets/${b}`))._data.market.status, 'settled');
+  assert.equal((await A(`/markets/${a}`))._data.market.status, 'settled'); // a correção em cascata usa o mesmo prazo (0 = paga na hora)
+  assert.equal(await bal(C) > 0, true);
 });
