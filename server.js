@@ -4,21 +4,20 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const cookieParser = require('cookie-parser');
-const { pool, init, START_BALANCE } = require('./db');
+const { pool, init } = require('./db');
 const engine = require('./engine');
 const bot = require('./bot');
+const settings = require('./settings');
 
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-troque-em-producao';
 const ADMIN_EMAILS = (process.env.ADMIN_EMAIL || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
 const IS_PROD = process.env.NODE_ENV === 'production';
 const BOT_ENABLED = process.env.BOT_ENABLED !== 'false';
-const DAILY_BONUS = 5000; // 50 Fichas por dia
-const INTEREST_APY = Number(process.env.INTEREST_APY || 0.035);   // rendimento anual (Kalshi: 3,5% variável)
-const INTEREST_MIN_AVG = 25000;                                    // saldo médio mínimo no mês: 250 Fichas
-const COMBO_MAX_LOSS = 2500000;                                     // perda máxima por pessoa em combos com as mesmas pernas (25.000 Fichas)
-const COMBO_SPREAD = 0.05;                                         // margem do formador nas cotações de combo
-const COMBO_QUOTE_SECONDS = 15;
+// Parâmetros editáveis no painel (v4.0): bônus, Fichas iniciais, rendimento, combos e prazos ficam em settings.js
+const P = key => settings.get(key);
+const fichas = c => (c / 100).toLocaleString('pt-BR', { maximumFractionDigits: 2 });
+const welcomeText = () => `Bem-vindo ao Palpita! Você recebeu ${fichas(P('start_balance'))} Fichas para começar.`;
 const APP_URL = (process.env.APP_URL || '').replace(/\/$/, '');
 const CATEGORIES = ['Esportes', 'Política', 'Economia', 'Entretenimento', 'Música', 'Clima'];
 
@@ -116,10 +115,9 @@ app.post('/api/register', wrap(async (req, res) => {
     // Sem e-mail configurado não há como mandar o código: a conta já nasce confirmada.
     const needsCode = MAIL_ON();
     const { rows } = await pool.query(
-      'INSERT INTO users (name, email, password_hash, balance, is_admin, email_verified) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
-      [name, email, hash, START_BALANCE, ADMIN_EMAILS.includes(email), !needsCode]);
-    await pool.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)',
-      [rows[0].id, 'Bem-vindo ao Palpita! Você recebeu 1.000 Fichas para começar.', '#/']);
+      'INSERT INTO users (name, email, password_hash, balance, start_balance, is_admin, email_verified) VALUES ($1,$2,$3,$4,$4,$5,$6) RETURNING id',
+      [name, email, hash, P('start_balance'), ADMIN_EMAILS.includes(email), !needsCode]);
+    await pool.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)', [rows[0].id, welcomeText(), '#/']);
     setSession(res, rows[0]);
     const out = { ok: true, verify: needsCode };
     if (needsCode) {
@@ -274,11 +272,10 @@ async function oauthUser(col, sub, emailRaw, nameRaw, picture) {
         [u.id, sub, picture || null])).rows[0];
     } else {
       u = (await pool.query(
-        `INSERT INTO users (name, email, password_hash, balance, is_admin, email_verified, ${col}, avatar_url)
-         VALUES ($1,$2,$3,$4,$5,TRUE,$6,$7) RETURNING *`,
-        [name, email, 'oauth:' + crypto.randomBytes(16).toString('hex'), START_BALANCE, ADMIN_EMAILS.includes(email), sub, picture || null])).rows[0];
-      await pool.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)',
-        [u.id, 'Bem-vindo ao Palpita! Você recebeu 1.000 Fichas para começar.', '#/']);
+        `INSERT INTO users (name, email, password_hash, balance, start_balance, is_admin, email_verified, ${col}, avatar_url)
+         VALUES ($1,$2,$3,$4,$4,$5,TRUE,$6,$7) RETURNING *`,
+        [name, email, 'oauth:' + crypto.randomBytes(16).toString('hex'), P('start_balance'), ADMIN_EMAILS.includes(email), sub, picture || null])).rows[0];
+      await pool.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)', [u.id, welcomeText(), '#/']);
     }
   }
   if (ADMIN_EMAILS.includes(email) && !u.is_admin) await pool.query('UPDATE users SET is_admin=TRUE WHERE id=$1', [u.id]);
@@ -302,9 +299,9 @@ app.post('/api/bonus', auth, wrap(async (req, res) => {
   const r = await pool.query(
     `UPDATE users SET balance=balance+$2, bonus_total=bonus_total+$2, last_bonus_on=(NOW() AT TIME ZONE 'America/Sao_Paulo')::date
      WHERE id=$1 AND (last_bonus_on IS NULL OR last_bonus_on < (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) RETURNING balance`,
-    [req.user.id, DAILY_BONUS]);
+    [req.user.id, P('daily_bonus')]);
   if (!r.rowCount) throw new HttpError(400, 'Você já pegou o bônus de hoje. Volte amanhã!');
-  res.json({ ok: true, amount: DAILY_BONUS, balance: r.rows[0].balance });
+  res.json({ ok: true, amount: P('daily_bonus'), balance: r.rows[0].balance });
 }));
 
 // ---------- favoritos ----------
@@ -440,6 +437,9 @@ function marketView(m, book) {
 }
 
 app.get('/api/categories', (req, res) => res.json(CATEGORIES));
+// Parâmetros públicos (os textos do site usam estes valores, não números fixos)
+app.get('/api/config', (req, res) => res.json({ start_balance: P('start_balance'), daily_bonus: P('daily_bonus'), interest_apy: P('interest_apy'),
+  interest_min_avg: P('interest_min_avg'), default_max_loss: P('default_max_loss'), settlement_timer_seconds: P('settlement_timer_seconds') }));
 
 app.get('/api/events', wrap(async (req, res) => {
   const events = (await pool.query('SELECT * FROM events ORDER BY id')).rows;
@@ -453,11 +453,44 @@ app.get('/api/events', wrap(async (req, res) => {
     const open = ms.some(m => m.status === 'open');
     const close_at = ms.reduce((a, m) => (!a || m.close_at < a ? m.close_at : a), null);
     return { id: e.id, title: e.title, category: e.category, mutually_exclusive: e.mutually_exclusive, volume, open, close_at,
+      series_id: e.series_id, fee_type_override: e.fee_type_override, fee_multiplier_override: e.fee_multiplier_override,
       watched: watched.has(e.id), description: e.description,
       markets: ms.sort((a, b) => e.mutually_exclusive ? b.chance - a.chance : 0) };
   }).filter(e => e.markets.length);
   out.sort((a, b) => (b.open - a.open) || (b.volume - a.volume) || (a.id - b.id));
   res.json(out);
+}));
+
+// ---------- séries e taxas (API no formato da Kalshi) ----------
+const seriesView = s => ({ id: s.id, ticker: s.ticker, title: s.title, category: s.category, fee_type: s.fee_type,
+  fee_multiplier: Number(s.fee_multiplier), ...engine.feeRates(s.fee_type, s.fee_multiplier), events: s.events ?? undefined });
+app.get('/api/series', wrap(async (req, res) => {
+  const rows = (await pool.query(`SELECT s.*, (SELECT COUNT(*)::int FROM events e WHERE e.series_id=s.id) AS events FROM series s ORDER BY s.title`)).rows;
+  res.json({ series: rows.map(seriesView), fee_types: engine.FEE_TYPES.map(t => ({ id: t, label: engine.FEE_TYPE_LABEL[t] })) });
+}));
+app.get('/api/series/fee_changes', wrap(async (req, res) => {
+  const hist = req.query.show_historical === 'true';
+  const rows = (await pool.query(
+    `SELECT c.id, s.ticker AS series_ticker, c.fee_type, c.fee_multiplier, c.scheduled_at AS scheduled_ts, c.applied_at, c.cancelled
+     FROM fee_changes c JOIN series s ON s.id=c.series_id
+     WHERE ($1::text IS NULL OR s.ticker=$1) AND ($2 OR (c.applied_at IS NULL AND c.cancelled=FALSE)) ORDER BY c.scheduled_at DESC, c.id DESC LIMIT 200`,
+    [req.query.series_ticker || null, hist])).rows;
+  res.json({ series_fee_change_arr: rows });
+}));
+app.get('/api/series/:ticker', wrap(async (req, res) => {
+  const s = (await pool.query('SELECT * FROM series WHERE ticker=$1', [String(req.params.ticker).toUpperCase()])).rows[0];
+  if (!s) throw new HttpError(404, 'Série não encontrada.');
+  const events = (await pool.query('SELECT id, title, fee_type_override, fee_multiplier_override FROM events WHERE series_id=$1 ORDER BY id DESC LIMIT 200', [s.id])).rows;
+  res.json({ series: seriesView(s), events });
+}));
+app.get('/api/events/fee_changes', wrap(async (req, res) => {
+  const hist = req.query.show_historical === 'true';
+  const rows = (await pool.query(
+    `SELECT c.id, c.event_id, e.title AS event_title, s.ticker AS series_ticker, c.fee_type AS fee_type_override,
+       c.fee_multiplier AS fee_multiplier_override, c.scheduled_at AS scheduled_ts, c.applied_at, c.cancelled
+     FROM fee_changes c JOIN events e ON e.id=c.event_id LEFT JOIN series s ON s.id=e.series_id
+     WHERE ($1 OR (c.applied_at IS NULL AND c.cancelled=FALSE)) ORDER BY c.scheduled_at DESC, c.id DESC LIMIT 200`, [hist])).rows;
+  res.json({ event_fee_changes: rows });
 }));
 
 app.get('/api/events/:id', wrap(async (req, res) => {
@@ -498,7 +531,11 @@ app.get('/api/markets/:id', wrap(async (req, res) => {
     orders = (await pool.query(`SELECT id, side, price, qty, remaining, type, tif, expires_at, post_only, client_order_id, created_at FROM orders WHERE user_id=$1 AND market_id=$2 AND status='open' ORDER BY id DESC`, [user.id, m.id])).rows;
   }
   const watched = user ? (await pool.query('SELECT 1 FROM watchlist WHERE user_id=$1 AND event_id=$2', [user.id, e.id])).rowCount > 0 : false;
-  res.json({ event: e, market: marketView(m, book), book, history: history.map(h => ({ t: h.created_at, p: h.price })),
+  const fee = await engine.eventFee(pool, e.id);
+  const upcoming = (await pool.query(
+    `SELECT id, series_id, event_id, fee_type, fee_multiplier, scheduled_at FROM fee_changes
+     WHERE applied_at IS NULL AND cancelled=FALSE AND (event_id=$1 OR series_id=$2) ORDER BY scheduled_at`, [e.id, e.series_id])).rows;
+  res.json({ event: e, market: marketView(m, book), fee, fee_changes: upcoming.map(c => ({ ...c, ...(c.fee_type || c.fee_multiplier != null ? engine.feeRates(c.fee_type || fee?.type || 'quadratic', c.fee_multiplier ?? fee?.mult ?? 1) : {}) })), book, history: history.map(h => ({ t: h.created_at, p: h.price })),
     trades, siblings, position, orders, watched });
 }));
 
@@ -672,16 +709,16 @@ app.get('/api/portfolio', auth, wrap(async (req, res) => {
   const comboValue = combos.filter(c => c.status === 'open').reduce((s, c) => s + c.value, 0);
   const invested = positions.reduce((s, p) => s + p.value, 0) + comboValue;
   const total = req.user.balance + reserved + invested;
-  const u = (await pool.query('SELECT bonus_total, interest_total, interest_accrued FROM users WHERE id=$1', [req.user.id])).rows[0];
+  const u = (await pool.query('SELECT bonus_total, interest_total, interest_accrued, start_balance FROM users WHERE id=$1', [req.user.id])).rows[0];
   const extras = u.bonus_total + u.interest_total;
   const comboFees = (await pool.query('SELECT COALESCE(SUM(fee),0)::bigint AS f FROM combos WHERE COALESCE(fee_payer, user_id)=$1', [req.user.id])).rows[0].f;
   res.json({ balance: req.user.balance, reserved, invested, total, bonus: u.bonus_total, interest_total: u.interest_total,
-    interest_accrued: Math.floor(u.interest_accrued), interest_apy: INTEREST_APY, pnl: total - START_BALANCE - extras,
+    interest_accrued: Math.floor(u.interest_accrued), interest_apy: P('interest_apy'), start_balance: Number(u.start_balance), pnl: total - Number(u.start_balance) - extras,
     fees: fees + comboFees, positions, trades, settlements, combos });
 }));
 
 app.get('/api/leaderboard', wrap(async (req, res) => {
-  const users = (await pool.query('SELECT id, name, balance, bonus_total + interest_total AS bonus FROM users WHERE is_bot=FALSE')).rows;
+  const users = (await pool.query('SELECT id, name, balance, start_balance, bonus_total + interest_total AS bonus FROM users WHERE is_bot=FALSE')).rows;
   const comboVal = await comboValuesByUser();
   const reserved = (await pool.query(`SELECT user_id, SUM(reserved)::bigint AS r FROM orders WHERE status='open' GROUP BY user_id`)).rows;
   const pos = (await pool.query(
@@ -695,8 +732,8 @@ app.get('/api/leaderboard', wrap(async (req, res) => {
     val[p.user_id] = (val[p.user_id] || 0) + p.yes_qty * Math.max(0, c - fl) + p.no_qty * (100 - c);
   }
   const resv = Object.fromEntries(reserved.map(r => [r.user_id, r.r]));
-  const list = users.map(u => ({ name: u.name, bonus: u.bonus, total: u.balance + (resv[u.id] || 0) + (val[u.id] || 0) + (comboVal.get(u.id) || 0) }))
-    .map(u => ({ name: u.name, total: u.total, pnl: u.total - START_BALANCE - u.bonus })).sort((a, b) => b.pnl - a.pnl).slice(0, 100);
+  const list = users.map(u => ({ name: u.name, bonus: u.bonus, start: Number(u.start_balance), total: u.balance + (resv[u.id] || 0) + (val[u.id] || 0) + (comboVal.get(u.id) || 0) }))
+    .map(u => ({ name: u.name, total: u.total, pnl: u.total - u.start - u.bonus })).sort((a, b) => b.pnl - a.pnl).slice(0, 100);
   res.json(list);
 }));
 
@@ -783,19 +820,19 @@ async function checkComboLimit(db, userId, legs, addCost) {
   const open = (await db.query(`SELECT * FROM combos WHERE (user_id=$1 OR maker_id=$1) AND status='open'`, [userId])).rows;
   const used = open.filter(c => legsKey(c.legs) === key).reduce((s, c) =>
     s + (c.user_id === userId ? c.price : 100 - c.price) * c.qty + ((c.fee_payer || c.user_id) === userId ? Number(c.fee) : 0), 0);
-  if (used + addCost > COMBO_MAX_LOSS)
-    throw new HttpError(400, `Limite de perda máxima neste combo: ${(COMBO_MAX_LOSS / 100).toLocaleString('pt-BR')} Fichas por pessoa.`);
+  if (used + addCost > P('combo_max_loss'))
+    throw new HttpError(400, `Limite de perda máxima neste combo: ${(P('combo_max_loss') / 100).toLocaleString('pt-BR')} Fichas por pessoa.`);
 }
 app.post('/api/combos/quote', auth, wrap(async (req, res) => {
   const qty = int(req.body.qty);
   if (!qty || qty < 1 || qty > 100000) throw new HttpError(400, 'Quantidade inválida.');
   const { legs, ch } = await validateLegs(req.body.legs);
   const fair = comboFair(legs, ch);
-  const price = Math.min(99, Math.max(1, Math.ceil(fair * 100 * (1 + COMBO_SPREAD) + 1)));
+  const price = Math.min(99, Math.max(1, Math.ceil(fair * 100 * (1 + P('combo_spread')) + 1)));
   const feeC = engine.fee(0.07, qty, price);
   await checkComboLimit(pool, req.user.id, legs, price * qty + feeC);
   const id = crypto.randomBytes(12).toString('hex');
-  const expires = new Date(Date.now() + COMBO_QUOTE_SECONDS * 1000);
+  const expires = new Date(Date.now() + P('combo_quote_seconds') * 1000);
   await pool.query(`INSERT INTO combo_quotes (id, user_id, side, legs, qty, price, fee, expires_at) VALUES ($1,$2,'BUY',$3,$4,$5,$6,$7)`,
     [id, req.user.id, JSON.stringify(legs), qty, price, feeC, expires]);
   res.json({ quoteId: id, price, qty, fee: feeC, cost: price * qty + feeC, payout: 100 * qty, fair: Math.round(fair * 1000) / 10, expires_at: expires, legs });
@@ -806,11 +843,11 @@ app.post('/api/combos/:id/sell-quote', auth, wrap(async (req, res) => {
   if (c.maker_id !== await bot.botId(pool)) throw new HttpError(400, 'Este combo foi fechado com outro participante. Ele fica até o resultado.');
   const ch = await chancesFor(c.legs.map(l => l.market_id));
   const fair = comboFair(c.legs, ch);
-  const price = Math.min(99, Math.max(0, Math.floor(fair * 100 * (1 - COMBO_SPREAD) - 1)));
+  const price = Math.min(99, Math.max(0, Math.floor(fair * 100 * (1 - P('combo_spread')) - 1)));
   if (price < 1) throw new HttpError(400, 'O formador de mercado não tem oferta de compra para este combo agora.');
   const feeC = engine.fee(0.07, c.qty, price);
   const id = crypto.randomBytes(12).toString('hex');
-  const expires = new Date(Date.now() + COMBO_QUOTE_SECONDS * 1000);
+  const expires = new Date(Date.now() + P('combo_quote_seconds') * 1000);
   await pool.query(`INSERT INTO combo_quotes (id, user_id, combo_id, side, legs, qty, price, fee, expires_at) VALUES ($1,$2,$3,'SELL',$4,$5,$6,$7,$8)`,
     [id, req.user.id, c.id, JSON.stringify(c.legs), c.qty, price, feeC, expires]);
   res.json({ quoteId: id, price, qty: c.qty, fee: feeC, receive: price * c.qty - feeC, expires_at: expires });
@@ -861,8 +898,8 @@ async function expireRfqs(db) {
   return r.rowCount;
 }
 function botRfqQuote(fair) {
-  const ask = Math.min(99, Math.max(1, Math.ceil(fair * 100 * (1 + COMBO_SPREAD) + 1)));   // o que quem pede paga pelo Sim
-  const yesBid = Math.min(99, Math.max(0, Math.floor(fair * 100 * (1 - COMBO_SPREAD) - 1)));
+  const ask = Math.min(99, Math.max(1, Math.ceil(fair * 100 * (1 + P('combo_spread')) + 1)));   // o que quem pede paga pelo Sim
+  const yesBid = Math.min(99, Math.max(0, Math.floor(fair * 100 * (1 - P('combo_spread')) - 1)));
   return { yes_bid: Math.min(yesBid, ask - 1), no_bid: 100 - ask };
 }
 function quoteOut(q, botId, n) {
@@ -1021,7 +1058,7 @@ async function runInterestDay(day) {           // day = 'AAAA-MM-DD' (fechamento
   const list = await portfolioValueAll();
   let accrued = 0;
   for (const u of list) {
-    const a = u.value * INTEREST_APY / 365;
+    const a = u.value * P('interest_apy') / 365;
     const r = await pool.query(`INSERT INTO portfolio_daily (user_id, day, value, accrued) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, [u.id, day, u.value, a]);
     if (r.rowCount) { await pool.query('UPDATE users SET interest_accrued=interest_accrued+$2 WHERE id=$1', [u.id, a]); accrued++; }
   }
@@ -1039,10 +1076,10 @@ async function runInterestDay(day) {           // day = 'AAAA-MM-DD' (fechamento
            AND to_char(pd.day,'YYYY-MM')=$1 WHERE u.is_bot=FALSE GROUP BY u.id, u.interest_accrued`, [month])).rows;
         for (const u of rows) {
           const amount = Math.floor(u.interest_accrued);
-          if (Number(u.avg) >= INTEREST_MIN_AVG && amount > 0) {
+          if (Number(u.avg) >= P('interest_min_avg') && amount > 0) {
             await client.query('UPDATE users SET balance=balance+$2, interest_total=interest_total+$2 WHERE id=$1', [u.id, amount]);
             await client.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)',
-              [u.id, `Rendimento de ${month}: você recebeu ${(amount / 100).toFixed(2)} Fichas (${(INTEREST_APY * 100).toFixed(2)}% ao ano sobre saldo e posições).`, '#/carteira']);
+              [u.id, `Rendimento de ${month}: você recebeu ${(amount / 100).toFixed(2)} Fichas (${(P('interest_apy') * 100).toFixed(2)}% ao ano sobre saldo e posições).`, '#/carteira']);
             paid++;
           }
         }
@@ -1084,11 +1121,13 @@ app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
   const taker = Math.min(0.2, Math.max(0, Number(b.taker_fee_rate ?? 0.07)));
   const maker = Math.min(0.2, Math.max(0, Number(b.maker_fee_rate ?? 0)));
   const limit = Math.min(10000000, Math.max(1, int(b.position_limit) || 25000));
-  const maxLoss = Math.round(Math.min(1e9, Math.max(1, Number(b.max_loss_limit) || 25000)) * 100); // em Fichas → centavos
+  const maxLoss = Math.round(Math.min(1e9, Math.max(1, Number(b.max_loss_limit) || P('default_max_loss') / 100)) * 100); // em Fichas → centavos
   const recurrence = ['daily', 'weekly'].includes(b.recurrence) ? b.recurrence : 'none';
+  const seriesId = b.series_id ? int(b.series_id) : null;
+  if (seriesId && !(await pool.query('SELECT 1 FROM series WHERE id=$1', [seriesId])).rowCount) throw new HttpError(400, 'Série não encontrada.');
   const id = await tx(async client => {
-    const ev = await client.query('INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
-      [title, String(b.description || '').slice(0, 3000), category, exclusive]);
+    const ev = await client.query('INSERT INTO events (title, description, category, mutually_exclusive, series_id) VALUES ($1,$2,$3,$4,$5) RETURNING id',
+      [title, String(b.description || '').slice(0, 3000), category, exclusive, seriesId]);
     let sort = 0;
     for (const o of list) {
       const p = Math.min(97, Math.max(3, int(o.price) || 50));
@@ -1103,10 +1142,98 @@ app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
         [ev.rows[0].id, mTitle, rules.slice(0, 3000), String(b.source || '').slice(0, 300), closeAt, p, taker, maker, limit, recurrence, sort++, kind, floor, cap, unit, maxLoss]);
       await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [m.rows[0].id, p]);
     }
+    if (seriesId) await engine.refreshEventFees(client, ev.rows[0].id); // com série, a taxa vem da série (as digitadas são ignoradas)
     return ev.rows[0].id;
   });
   if (BOT_ENABLED) bot.refreshAll(pool).then(() => broadcast({ type: 'events' }));
   res.json({ ok: true, id });
+}));
+
+// ---------- admin: séries, mudanças de taxa (imediatas ou agendadas) e parâmetros ----------
+app.post('/api/admin/series', auth, adminOnly, wrap(async (req, res) => {
+  const b = req.body;
+  const ticker = String(b.ticker || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 30);
+  const title = String(b.title || '').trim().slice(0, 120);
+  const type = b.fee_type || 'quadratic', mult = b.fee_multiplier ?? 1;
+  if (ticker.length < 2) throw new HttpError(400, 'Código da série: letras e números, como ESPORTES ou DOLAR.');
+  if (title.length < 3) throw new HttpError(400, 'Dê um nome à série.');
+  try { engine.checkFee(type, mult); } catch (e) { throw new HttpError(400, e.message); }
+  try {
+    const s = (await pool.query('INSERT INTO series (ticker, title, category, fee_type, fee_multiplier) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+      [ticker, title, String(b.category || '').slice(0, 40), type, Number(mult)])).rows[0];
+    res.status(201).json({ ok: true, series: seriesView(s) });
+  } catch (e) { if (e.code === '23505') throw new HttpError(409, 'Já existe uma série com esse código.'); throw e; }
+}));
+app.post('/api/admin/series/:id', auth, adminOnly, wrap(async (req, res) => {
+  const title = String(req.body.title || '').trim().slice(0, 120);
+  if (title.length < 3) throw new HttpError(400, 'Dê um nome à série.');
+  const r = await pool.query('UPDATE series SET title=$2, category=$3 WHERE id=$1 RETURNING *', [int(req.params.id), title, String(req.body.category || '').slice(0, 40)]);
+  if (!r.rowCount) throw new HttpError(404, 'Série não encontrada.');
+  res.json({ ok: true, series: seriesView(r.rows[0]) });
+}));
+// Coloca um evento numa série (ou tira, com series_id vazio). A taxa dos mercados passa a seguir a série.
+app.post('/api/admin/events/:id/series', auth, adminOnly, wrap(async (req, res) => {
+  const evId = int(req.params.id), sid = req.body.series_id ? int(req.body.series_id) : null;
+  const r = await tx(async client => {
+    await engine.lock(client);
+    if (sid && !(await client.query('SELECT 1 FROM series WHERE id=$1', [sid])).rowCount) throw new HttpError(400, 'Série não encontrada.');
+    const u = await client.query('UPDATE events SET series_id=$2 WHERE id=$1', [evId, sid]);
+    if (!u.rowCount) throw new HttpError(404, 'Evento não encontrado.');
+    return engine.refreshEventFees(client, evId);
+  });
+  broadcast({ type: 'events' }); res.json({ ok: true, ...r });
+}));
+// Mudança de taxa: série (tipo + multiplicador) ou evento (ajuste; vazio = volta para a taxa da série).
+// Sem data = vale agora. Com data futura = fica agendada e o agendador aplica na hora marcada.
+app.post('/api/admin/fee_changes', auth, adminOnly, wrap(async (req, res) => {
+  const b = req.body;
+  const sid = b.series_id ? int(b.series_id) : null, eid = b.event_id ? int(b.event_id) : null;
+  if (!!sid === !!eid) throw new HttpError(400, 'Escolha uma série ou um evento.');
+  const empty = v => v === undefined || v === null || v === '';
+  let type = empty(b.fee_type) ? null : String(b.fee_type), mult = empty(b.fee_multiplier) ? null : Number(String(b.fee_multiplier).replace(',', '.'));
+  try { engine.checkFee(type, mult, !!eid); } catch (e) { throw new HttpError(400, e.message); }
+  if (sid && (type === null || mult === null)) throw new HttpError(400, 'Na série, informe o tipo e o multiplicador.');
+  const when = empty(b.scheduled_at) ? new Date() : new Date(b.scheduled_at);
+  if (isNaN(when)) throw new HttpError(400, 'Data inválida.');
+  const now = when <= new Date(Date.now() + 1000);
+  const r = await tx(async client => {
+    await engine.lock(client);
+    if (sid && !(await client.query('SELECT 1 FROM series WHERE id=$1', [sid])).rowCount) throw new HttpError(404, 'Série não encontrada.');
+    if (eid && !(await client.query('SELECT 1 FROM events WHERE id=$1', [eid])).rowCount) throw new HttpError(404, 'Evento não encontrado.');
+    const c = (await client.query(
+      `INSERT INTO fee_changes (series_id, event_id, fee_type, fee_multiplier, scheduled_at, created_by) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+      [sid, eid, type, mult, now ? new Date() : when, req.user.id])).rows[0];
+    return now ? { id: c.id, applied: true, ...(await engine.applyFeeChange(client, c.id)) } : { id: c.id, applied: false, scheduled_at: when };
+  });
+  if (r.applied) broadcast({ type: 'events' });
+  res.status(201).json({ ok: true, ...r });
+}));
+app.post('/api/admin/fee_changes/:id/cancel', auth, adminOnly, wrap(async (req, res) => {
+  const r = await pool.query('UPDATE fee_changes SET cancelled=TRUE WHERE id=$1 AND applied_at IS NULL AND cancelled=FALSE', [int(req.params.id)]);
+  if (!r.rowCount) throw new HttpError(400, 'Essa mudança já foi aplicada ou cancelada.');
+  res.json({ ok: true });
+}));
+app.get('/api/admin/fee_changes', auth, adminOnly, wrap(async (req, res) => {
+  const rows = (await pool.query(
+    `SELECT c.*, s.ticker AS series_ticker, s.title AS series_title, e.title AS event_title, u.name AS created_by_name
+     FROM fee_changes c LEFT JOIN series s ON s.id=c.series_id LEFT JOIN events e ON e.id=c.event_id LEFT JOIN users u ON u.id=c.created_by
+     ORDER BY (c.applied_at IS NULL AND NOT c.cancelled) DESC, c.scheduled_at DESC, c.id DESC LIMIT 200`)).rows;
+  res.json(rows);
+}));
+app.get('/api/admin/settings', auth, adminOnly, wrap(async (req, res) => {
+  const log = (await pool.query(
+    `SELECT c.key, c.old_value, c.new_value, c.created_at, u.name FROM settings_changes c LEFT JOIN users u ON u.id=c.user_id ORDER BY c.id DESC LIMIT 100`)).rows;
+  res.json({ settings: settings.list(), log });
+}));
+app.post('/api/admin/settings', auth, adminOnly, wrap(async (req, res) => {
+  const values = {};
+  for (const [k, v] of Object.entries(req.body || {})) {
+    try { values[k] = settings.parseInput(k, v); } catch (e) { throw new HttpError(400, e.message); }
+  }
+  if (!Object.keys(values).length) throw new HttpError(400, 'Nada para mudar.');
+  const changed = await tx(client => settings.setMany(client, values, req.user.id));
+  settings.applyCache(changed);
+  res.json({ ok: true, changed: changed.length, settings: settings.list() });
 }));
 
 app.get('/api/exchange/status', wrap(async (req, res) => res.json(await engine.exchangeStatus(pool))));
@@ -1167,6 +1294,7 @@ app.post('/api/admin/events/:id/markets', auth, adminOnly, wrap(async (req, res)
        VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,'binary',$12) RETURNING id`,
       [evId, title, rules, base.source, base.close_at, price, base.taker_fee_rate, base.maker_fee_rate, base.position_limit, base.recurrence, (base.sort || 0) + 1, base.max_loss_limit]);
     await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [nm.rows[0].id, price]);
+    await engine.refreshEventFees(client, evId);
     return nm.rows[0].id;
   });
   if (BOT_ENABLED) scheduleBot(id);
@@ -1255,6 +1383,9 @@ async function scheduler() {
     // 0) Ordens com vencimento
     const exp = await tx(client => engine.expireOrders(client));
     for (const mid of new Set(exp.map(o => o.market_id))) broadcast({ type: 'market', id: mid });
+    // 0a) Mudanças de taxa agendadas (como as fee changes da Kalshi)
+    const fc = await tx(async client => { await engine.lock(client); return engine.applyDueFeeChanges(client); });
+    if (fc.length) { console.log('Mudanças de taxa aplicadas:', fc.map(c => c.id).join(', ')); broadcast({ type: 'events' }); }
     // 0b) Rendimento diário (APY)
     await interestCatchUp();
     // 0b2) Pedidos de cotação (RFQ) vencidos
@@ -1279,8 +1410,9 @@ async function scheduler() {
         await tx(async client => {
           const already = (await client.query(`SELECT 1 FROM markets WHERE event_id IN (SELECT id FROM events WHERE title=$1) AND close_at=$2`, [ev.title, next])).rowCount;
           if (already) return;
-          const ne = await client.query('INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
-            [ev.title, ev.description, ev.category, ev.mutually_exclusive]);
+          const ne = await client.query(`INSERT INTO events (title, description, category, mutually_exclusive, series_id, fee_type_override, fee_multiplier_override)
+            VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+            [ev.title, ev.description, ev.category, ev.mutually_exclusive, ev.series_id, ev.fee_type_override, ev.fee_multiplier_override]);
           const siblings = (await client.query('SELECT * FROM markets WHERE event_id=$1 ORDER BY sort', [ev.id])).rows;
           for (const s of siblings) {
             const nm = await client.query(
@@ -1289,6 +1421,7 @@ async function scheduler() {
               [ne.rows[0].id, s.title, s.rules, s.source, next, s.initial_price, s.taker_fee_rate, s.maker_fee_rate, s.position_limit, s.recurrence, s.sort, s.kind, s.floor_value, s.cap_value, s.unit, s.max_loss_limit]);
             await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [nm.rows[0].id, s.initial_price]);
           }
+          await engine.refreshEventFees(client, ne.rows[0].id); // a nova edição usa a taxa que vale hoje na série
         });
         broadcast({ type: 'events' });
       }
@@ -1297,8 +1430,9 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v3.9.1 rodando na porta ${PORT}`));
-  setInterval(scheduler, 30000); scheduler();
+  await settings.load(pool);
+  app.listen(PORT, () => console.log(`Palpita v4.0 rodando na porta ${PORT}`));
+  setInterval(scheduler, Number(process.env.SCHEDULER_MS) || 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);
     setInterval(() => bot.refreshAll(pool).then(() => broadcast({ type: 'events' })), 90000);

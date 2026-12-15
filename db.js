@@ -10,7 +10,7 @@ if (!connectionString) { console.error('DATABASE_URL não definida.'); process.e
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 11;
+const SCHEMA_VERSION = 12;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -324,6 +324,52 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS apple_sub TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_apple_sub ON users(apple_sub) WHERE apple_sub IS NOT NULL;
 `;
 
+// v4.0: taxas por série (como a Kalshi: fee_type + fee_multiplier), ajuste por evento,
+// mudanças de taxa agendadas e parâmetros da plataforma editáveis no painel.
+const SCHEMA_V12 = `
+CREATE TABLE IF NOT EXISTS series (
+  id SERIAL PRIMARY KEY,
+  ticker TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '',
+  fee_type TEXT NOT NULL DEFAULT 'quadratic',          -- quadratic | quadratic_with_maker_fees
+  fee_multiplier DOUBLE PRECISION NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE events ADD COLUMN IF NOT EXISTS series_id INT REFERENCES series(id);
+ALTER TABLE events ADD COLUMN IF NOT EXISTS fee_type_override TEXT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS fee_multiplier_override DOUBLE PRECISION;
+CREATE TABLE IF NOT EXISTS fee_changes (
+  id SERIAL PRIMARY KEY,
+  series_id INT REFERENCES series(id),
+  event_id INT REFERENCES events(id) ON DELETE CASCADE,
+  fee_type TEXT,                                       -- no evento: NULL = volta a usar o da série
+  fee_multiplier DOUBLE PRECISION,
+  scheduled_at TIMESTAMPTZ NOT NULL,
+  applied_at TIMESTAMPTZ,
+  cancelled BOOLEAN NOT NULL DEFAULT FALSE,
+  created_by INT REFERENCES users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK ((series_id IS NULL) <> (event_id IS NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_fee_changes_due ON fee_changes(scheduled_at) WHERE applied_at IS NULL AND cancelled = FALSE;
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value DOUBLE PRECISION NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS settings_changes (
+  id SERIAL PRIMARY KEY,
+  key TEXT NOT NULL,
+  old_value DOUBLE PRECISION,
+  new_value DOUBLE PRECISION NOT NULL,
+  user_id INT REFERENCES users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+-- Fichas iniciais de cada pessoa (o lucro no ranking é calculado contra o valor que ELA recebeu)
+ALTER TABLE users ADD COLUMN IF NOT EXISTS start_balance BIGINT NOT NULL DEFAULT ${START_BALANCE};
+`;
+
 // v9: pedidos de cotação (RFQ) abertos a vários formadores, como na Kalshi.
 const SCHEMA_V9 = `
 CREATE TABLE IF NOT EXISTS rfqs (
@@ -400,6 +446,7 @@ async function init() {
   await pool.query(SCHEMA_V9);
   await pool.query(SCHEMA_V10);
   await pool.query(SCHEMA_V11);
+  await pool.query(SCHEMA_V12);
   if (current >= 2 && current < 3) {
     console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
     await createEvent(SCALAR_EXAMPLE);

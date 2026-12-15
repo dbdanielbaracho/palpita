@@ -13,6 +13,7 @@
 
 class TradeError extends Error { constructor(msg, status = 400) { super(msg); this.status = status; } }
 
+const settings = require('./settings');
 const ENGINE_LOCK = 4242; // serializa operações de negociação (consistência total)
 
 function fee(rate, qty, price) {
@@ -526,11 +527,9 @@ async function voidMarket(client, marketId, reason = '') {
 // O admin determina o resultado; começa o prazo de liquidação (settlement timer). Durante o prazo, quem tem posição
 // pode contestar. Contestado, o admin corrige (amended, o prazo recomeça) ou rejeita (volta a determinado, prazo recomeça).
 // Terminado o prazo sem contestação aberta, o mercado é liquidado e os vencedores recebem.
-const DEFAULT_TIMER = Number.isFinite(Number(process.env.SETTLEMENT_TIMER_SECONDS)) && process.env.SETTLEMENT_TIMER_SECONDS !== ''
-  ? Number(process.env.SETTLEMENT_TIMER_SECONDS) : 3600;
 const DETERMINED = ['determined', 'disputed', 'amended'];
 function timerOf(t) {
-  if (t === undefined || t === null || t === '') return DEFAULT_TIMER;
+  if (t === undefined || t === null || t === '') return settings.get('settlement_timer_seconds');
   t = Number(t);
   if (!Number.isInteger(t) || t < 0 || t > 30 * 86400) throw new TradeError('Prazo de liquidação inválido (0 a 30 dias, em segundos).');
   return t;
@@ -819,4 +818,88 @@ async function quote(db, { userId, marketId, side, price, qty, type }) {
     total: cost + fees + restingCollateral, payoutIfWin: (filled + resting) * (100 - fl) };
 }
 
-module.exports = { raiseFloor, floorOf, determineMarket, finalizeMarket, disputeMarket, amendMarket, rejectDisputes, finalizeDue, voidMarket, orderGroupAction, orderGroupView, exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };
+// ---------- Taxas por série, ajuste por evento e mudanças agendadas (como a Kalshi) ----------
+// Kalshi: cada série tem fee_type + fee_multiplier; o evento pode sobrepor um ou os dois (null = usa o da série);
+// mudanças de taxa são registradas com data marcada (scheduled_ts) e passam a valer sozinhas.
+// Fórmula: taker 0,07 × M × C × P × (1−P); maker 0,0175 × M × C × P × (1−P) só no tipo quadratic_with_maker_fees.
+const FEE_TYPES = ['quadratic', 'quadratic_with_maker_fees'];
+const FEE_TYPE_LABEL = { quadratic: 'Só taker paga', quadratic_with_maker_fees: 'Taker e maker pagam' };
+const MAX_MULT = 3;
+function feeRates(type, mult) {
+  const m = Number(mult);
+  return { taker: Math.round(0.07 * m * 1e6) / 1e6, maker: type === 'quadratic_with_maker_fees' ? Math.round(0.0175 * m * 1e6) / 1e6 : 0 };
+}
+function checkFee(type, mult, allowNull = false) {
+  if (type === null && allowNull) { /* ok */ } else if (!FEE_TYPES.includes(type)) throw new TradeError('Tipo de taxa inválido.');
+  if (mult === null && allowNull) return;
+  const m = Number(mult);
+  if (!Number.isFinite(m) || m < 0 || m > MAX_MULT) throw new TradeError(`Multiplicador de 0 a ${MAX_MULT}.`);
+}
+// Taxa que vale para o evento: ajuste do evento > série. Sem série e sem ajuste: null (o mercado mantém a taxa própria).
+async function eventFee(client, eventId) {
+  const ev = (await client.query(
+    `SELECT e.fee_type_override, e.fee_multiplier_override, s.id AS sid, s.ticker, s.fee_type, s.fee_multiplier
+     FROM events e LEFT JOIN series s ON s.id=e.series_id WHERE e.id=$1`, [eventId])).rows[0];
+  if (!ev) return null;
+  if (!ev.sid && ev.fee_type_override === null && ev.fee_multiplier_override === null) return null;
+  const type = ev.fee_type_override ?? ev.fee_type ?? 'quadratic';
+  const mult = ev.fee_multiplier_override ?? ev.fee_multiplier ?? 1;
+  const source = ev.fee_type_override !== null || ev.fee_multiplier_override !== null ? 'event' : 'series';
+  return { type, mult: Number(mult), source, series: ev.ticker || null, ...feeRates(type, mult) };
+}
+// Aplica a taxa efetiva aos mercados do evento que ainda negociam.
+// Se a taxa de maker subir, as ordens paradas no livro precisam de mais garantia para a taxa:
+// tira do saldo; sem saldo, a ordem é cancelada (motivo fee_change) e a garantia volta.
+async function refreshEventFees(client, eventId) {
+  const f = await eventFee(client, eventId);
+  if (!f) return { changed: 0, cancelled: 0 };
+  const mkts = (await client.query(`SELECT * FROM markets WHERE event_id=$1 AND status IN ('open','closed') FOR UPDATE`, [eventId])).rows;
+  let changed = 0, cancelled = 0;
+  for (const m of mkts) {
+    if (Number(m.taker_fee_rate) === f.taker && Number(m.maker_fee_rate) === f.maker) continue;
+    changed++;
+    await client.query('UPDATE markets SET taker_fee_rate=$2, maker_fee_rate=$3 WHERE id=$1', [m.id, f.taker, f.maker]);
+    if (f.maker > Number(m.maker_fee_rate)) {
+      const open = (await client.query(`SELECT * FROM orders WHERE market_id=$1 AND status='open' ORDER BY id FOR UPDATE`, [m.id])).rows;
+      for (const o of open) {
+        const extra = makerFeeReserve(f.maker, o.remaining, o.price) - makerFeeReserve(Number(m.maker_fee_rate), o.remaining, o.price);
+        if (extra <= 0) continue;
+        if (await moveBalance(client, o.user_id, -extra)) {
+          await client.query('UPDATE orders SET reserved=reserved+$2 WHERE id=$1', [o.id, extra]);
+        } else {
+          await cancelOrderRow(client, o, 'fee_change');
+          await notify(client, o.user_id, `Sua ordem no mercado "${m.title}" foi cancelada: a taxa de maker subiu e o saldo não cobria a nova garantia.`, `#/mercado/${m.id}`);
+          cancelled++;
+        }
+      }
+    }
+  }
+  return { changed, cancelled };
+}
+// Aplica uma mudança de taxa (agendada ou imediata). Na série: muda a série e todos os seus eventos.
+// No evento: grava o ajuste (null nos dois = volta para a taxa da série).
+async function applyFeeChange(client, changeId) {
+  const c = (await client.query('SELECT * FROM fee_changes WHERE id=$1 FOR UPDATE', [changeId])).rows[0];
+  if (!c || c.applied_at || c.cancelled) return null;
+  let events = [];
+  if (c.series_id) {
+    await client.query('UPDATE series SET fee_type=$2, fee_multiplier=$3 WHERE id=$1', [c.series_id, c.fee_type, c.fee_multiplier]);
+    events = (await client.query('SELECT id FROM events WHERE series_id=$1', [c.series_id])).rows.map(r => r.id);
+  } else {
+    await client.query('UPDATE events SET fee_type_override=$2, fee_multiplier_override=$3 WHERE id=$1', [c.event_id, c.fee_type, c.fee_multiplier]);
+    events = [c.event_id];
+  }
+  await client.query('UPDATE fee_changes SET applied_at=NOW() WHERE id=$1', [c.id]);
+  let changed = 0, cancelled = 0;
+  for (const id of events) { const r = await refreshEventFees(client, id); changed += r.changed; cancelled += r.cancelled; }
+  return { id: c.id, markets: changed, cancelled };
+}
+async function applyDueFeeChanges(client) {
+  const due = (await client.query(
+    `SELECT id FROM fee_changes WHERE applied_at IS NULL AND cancelled=FALSE AND scheduled_at <= NOW() ORDER BY scheduled_at, id`)).rows;
+  const out = [];
+  for (const d of due) { const r = await applyFeeChange(client, d.id); if (r) out.push(r); }
+  return out;
+}
+
+module.exports = { FEE_TYPES, FEE_TYPE_LABEL, MAX_MULT, feeRates, checkFee, eventFee, refreshEventFees, applyFeeChange, applyDueFeeChanges, raiseFloor, floorOf, determineMarket, finalizeMarket, disputeMarket, amendMarket, rejectDisputes, finalizeDue, voidMarket, orderGroupAction, orderGroupView, exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };

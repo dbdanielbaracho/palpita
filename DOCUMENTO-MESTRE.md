@@ -11,7 +11,7 @@
 |---|---|
 | **Nome** | Palpita (nome provisório) |
 | **O que é** | Plataforma de mercados de previsão que reproduz a **lógica de negócio da Kalshi** (livro de ofertas, ordens, taxas, eventos, liquidação), com marca e visual próprios |
-| **Versão atual** | **3.7** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
+| **Versão atual** | **4.0** — taxas por série com multiplicador, ajuste por evento e mudanças agendadas (como a Kalshi), parâmetros editáveis no painel, login com Google e código por e-mail; antes disso (3.7): regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
 | **Moeda** | Somente **Fichas virtuais**: não podem ser compradas nem trocadas por dinheiro ou prêmios |
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (**público** hoje; tornar privado é decisão do dono, nas configurações do repositório no GitHub) |
@@ -83,6 +83,41 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 - **Maker** (ordem que estava no livro): **0%** (padrão). Configurável por mercado, por exemplo 1,75% como em algumas séries da Kalshi.
 - Sem taxa para ordens que não executam e para cancelamentos.
 - Exemplo: 100 contratos a 50¢ como taker = 0,07 × 100 × 0,5 × 0,5 = **1,75 Ficha**.
+
+### 2.6.1 Taxas por série, ajuste por evento e mudanças agendadas (v4.0, como a Kalshi)
+Na Kalshi a taxa não é fixa: cada **série** tem `fee_type` e `fee_multiplier`, o evento pode ter um ajuste próprio e as mudanças são publicadas com data marcada (`GET /series/fee_changes`, `GET /events/fee_changes`). O Palpita faz igual:
+
+| Conceito | Kalshi | Palpita |
+|---|---|---|
+| Série | `fee_type` + `fee_multiplier` (M) | Tabela `series` (código, nome, categoria, tipo, M de 0 a 3) |
+| Tipos | `quadratic`, `quadratic_with_maker_fees`, (`quadratic_with_combo_maker_fees`, `flat`) | `quadratic` (só taker paga) e `quadratic_with_maker_fees` (taker e maker pagam). Os dois últimos da Kalshi **não** foram feitos |
+| Fórmula | taker 0,07 × M; maker 0,0175 × M | Igual |
+| Ajuste no evento | `fee_type_override` / `fee_multiplier_override`; nulo = usa o da série | Igual (`events.fee_type_override`, `events.fee_multiplier_override`) |
+| Mudança agendada | `scheduled_ts` | Tabela `fee_changes`: o agendador aplica sozinho na data; pode ser cancelada antes; aplicadas e canceladas ficam no histórico |
+| Evento sem série | — | Mantém a taxa digitada na criação (todos os eventos anteriores à v4.0) |
+
+- **Quem manda:** ajuste do evento → série → (sem série) taxa própria do mercado. A taxa efetiva fica gravada em cada mercado (`taker_fee_rate`, `maker_fee_rate`) e é recalculada quando muda a série, o ajuste, a série do evento, ou quando nasce um novo resultado ou a próxima edição de um mercado recorrente (que herda série e ajuste).
+- **Ordens paradas no livro quando a taxa de maker sobe:** a garantia da taxa é completada com o saldo da pessoa; sem saldo, a ordem é cancelada (motivo "taxa de maker subiu"), a garantia volta e a pessoa recebe aviso. Se a taxa cai, a sobra volta ao executar ou cancelar. *Decisão do Palpita: a Kalshi não documenta este caso.*
+- **Onde ver:** a página do mercado mostra a taxa, a origem (série ou ajuste), o multiplicador e as mudanças agendadas. API pública: `GET /api/series`, `GET /api/series/:ticker`, `GET /api/series/fee_changes?series_ticker=&show_historical=true`, `GET /api/events/fee_changes`.
+- **Painel → Séries e taxas:** criar série, mudar taxa (agora ou com data), colocar evento numa série, cancelar mudança agendada, histórico com quem fez.
+
+### 2.6.2 Parâmetros da plataforma (v4.0)
+Valores que antes estavam fixos no código agora ficam na tabela `settings` e mudam no **Painel → Parâmetros**, com histórico (`settings_changes`: valor antigo, novo, quem e quando). Valem na hora, sem novo deploy:
+
+| Parâmetro | Padrão |
+|---|---|
+| Fichas ao criar a conta | 1.000 |
+| Bônus diário | 50 Fichas |
+| Rendimento ao ano (APY) | 3,5% (ou `INTEREST_APY`, se existir) |
+| Saldo médio mínimo para render | 250 Fichas |
+| Margem do formador nos combos | 5% |
+| Perda máxima por pessoa em combos iguais | 25.000 Fichas |
+| Validade da cotação do formador (combos) | 15 s |
+| Prazo padrão de contestação | 3.600 s (ou `SETTLEMENT_TIMER_SECONDS`) |
+| Limite de perda padrão por mercado (novos mercados) | 25.000 Fichas |
+
+- Cada conta guarda as **Fichas iniciais que recebeu** (`users.start_balance`); o lucro na carteira e no ranking é calculado contra esse valor, então mudar o parâmetro não distorce quem já tinha conta.
+- Os textos do site ("ganhe X Fichas", "Como funciona") leem esses valores em `GET /api/config`.
 
 ### 2.7 Eventos, resultados múltiplos e faixas
 - Um **evento** agrupa um ou mais mercados.
@@ -238,7 +273,7 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 | Tempo real | Server-Sent Events (`/api/stream`) |
 | Frontend | HTML + CSS + JavaScript puro (SPA com rotas `#/`), sem etapa de build |
 | Gráficos | Chart.js servido pelo próprio servidor (`/vendor/chart.js`) |
-| Testes | `node --test test/engine.test.js` (42 testes de ponta a ponta do motor) |
+| Testes | `test/engine.test.js` (52, motor), `test/auth.test.js` (6, login e códigos), `test/fees.test.js` (12, séries, taxas agendadas e parâmetros; servidor com `SCHEDULER_MS=1000`) |
 
 ### Estrutura de arquivos
 ```
@@ -496,6 +531,7 @@ Concluído nas v3.2 a v3.7: ~~pausa geral~~, ~~ordens em lote~~, ~~grupos de ord
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 | 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
+| 15/12/2026 | **4.0** | **Taxas parametrizadas como na Kalshi e parâmetros no painel:** séries com tipo de taxa e multiplicador, ajuste por evento, mudanças de taxa imediatas ou agendadas (aplicadas sozinhas pelo agendador, com histórico e cancelamento), garantia de maker completada ou ordem cancelada quando a taxa sobe, novas telas "Séries e taxas" e "Parâmetros", API `/api/series`, `/api/series/fee_changes`, `/api/events/fee_changes`, `/api/config`. Fichas iniciais por conta. Migração v11→v12 sem perda de dados (eventos atuais ficam sem série e mantêm suas taxas). 52 + 6 + 12 testes. |
 | 15/12/2026 | **3.9.1** | **Decisão do dono: login rápido só com Google.** O "Continuar com Apple" foi retirado (exigiria Apple Developer pago). Continuam: Google e e-mail com senha + código de acesso. |
 | 15/12/2026 | **3.9** | **Os três jeitos de entrar da Kalshi:** Google, Apple e e-mail. Botão "Continuar com Apple" (Sign in with Apple pelo servidor: segredo ES256 assinado com a chave `.p8`, retorno por POST com cookie SameSite=None, checagem de state, nonce, emissor, destinatário e validade; o nome só vem na primeira vez). Login com e-mail e senha agora pede também um **código de acesso** enviado ao e-mail (vale 15 min, 5 tentativas, reenvio a cada 60 s), com a opção "confiar neste aparelho por 30 dias". Contas Google e Apple com o mesmo e-mail viram uma só. Migração v10→v11 sem perda de dados. 52 + 7 testes (6 de login após retirar a Apple). |
 | 15/12/2026 | **3.8** | **Entrar com Google e confirmação de e-mail, como na Kalshi:** botão "Continuar com Google" (OpenID Connect no servidor, checagem de state, emissor, destinatário, validade e e-mail verificado); conta Google com o mesmo e-mail é ligada à existente. Cadastro por e-mail exige código de 6 dígitos enviado pelo Resend (15 minutos, 5 tentativas, reenvio a cada 60 s); até confirmar, a conta só consulta. Páginas de Termos de Uso e Política de Privacidade (`/termos.html`, `/privacidade.html`). Migração v9→v10 sem perda de dados (contas antigas ficam confirmadas). 52 + 3 testes. |

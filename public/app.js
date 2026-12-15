@@ -2,7 +2,7 @@
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const app = $('#app');
-let me = null, categories = [], chart = null, current = null; // current = { kind, id, refresh }
+let me = null, categories = [], chart = null, current = null, cfg = { start_balance: 100000, daily_bonus: 5000, interest_apy: 0.035, interest_min_avg: 25000, default_max_loss: 2500000, settlement_timer_seconds: 3600 }; // current = { kind, id, refresh }
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const nf = (n, d = 2) => Number(n).toLocaleString('pt-BR', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -32,7 +32,7 @@ function addLeg(leg) {
 }
 const TIF_LBL = { gtc: 'Até cancelar', ioc: 'Imediata ou cancela', fok: 'Tudo ou nada' };
 const REASON_LBL = { user: 'cancelada por você', expired: 'venceu', self_trade: 'autonegociação', ioc: 'resto cancelado (imediata)', fok: 'tudo ou nada',
-  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração', bot_refresh: 'renovação do formador', exchange_paused: 'pausa geral', order_group: 'limite do grupo de ordens', market_voided: 'mercado anulado', floor_raised: 'piso de liquidação subiu' };
+  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração', bot_refresh: 'renovação do formador', exchange_paused: 'pausa geral', order_group: 'limite do grupo de ordens', market_voided: 'mercado anulado', floor_raised: 'piso de liquidação subiu', fee_change: 'taxa de maker subiu' };
 
 async function toggleWatch(eventId, on) {
   if (!me) { location.hash = '#/entrar'; return; }
@@ -251,6 +251,7 @@ async function pageEvent(id) {
   await render();
 }
 
+const FEE_LABEL = { quadratic: 'Só taker paga', quadratic_with_maker_fees: 'Taker e maker pagam' };
 async function pageMarket(id, params) {
   const state = { tab: 'BUY', side: params.get('lado') === 'NO' ? 'NO' : 'YES', type: 'limit', price: null, qty: 10, period: 'Tudo', bookView: 'table',
     tif: 'gtc', expires: '', postOnly: false, cancelOnPause: false, maxCost: '', stp: 'taker_at_cross', adv: false };
@@ -332,6 +333,8 @@ async function pageMarket(id, params) {
       ${m.settlement_floor ? `<div class="kv"><span>Piso de liquidação</span><b>${m.settlement_floor}¢ já garantidos e pagos a quem tinha Sim. Agora o Sim custa preço − ${m.settlement_floor}¢ e recebe o valor final − ${m.settlement_floor}¢.</b></div>` : ''}
       <div class="kv"><span>Pagamento</span><b>${isScalar(m) ? `Proporcional: Sim recebe de 0¢ (${fmtVal(m, m.floor_value)}) a 100¢ (${fmtVal(m, m.cap_value)}); Não recebe o restante` : '100¢ (1 Ficha) por contrato vencedor'}</b></div>
       <div class="kv"><span>Taxa taker / maker</span><b>${nf(m.taker_fee_rate * 100, 2)}% / ${nf(m.maker_fee_rate * 100, 2)}% × C × P × (1−P)</b></div>
+      ${d.fee ? `<div class="kv"><span>Origem da taxa</span><b>${d.fee.source === 'event' ? 'Ajuste deste evento' : 'Série ' + esc(d.fee.series)} · ${esc(FEE_LABEL[d.fee.type] || d.fee.type)} · multiplicador ${nf(d.fee.mult, 2)}</b></div>` : ''}
+      ${(d.fee_changes || []).map(c => `<div class="kv"><span>Mudança agendada</span><b>${fmtDT(c.scheduled_at)}: ${c.taker != null ? `taker ${nf(c.taker * 100, 2)}% / maker ${nf(c.maker * 100, 2)}%` : 'volta à taxa da série'}</b></div>`).join('')}
       <div class="kv"><span>Limite de posição</span><b>perda máxima de ${F(m.max_loss_limit)} Fichas por pessoa</b></div>
       ${m.recurrence !== 'none' ? `<div class="kv"><span>Recorrência</span><b>${m.recurrence === 'daily' ? 'Diária' : 'Semanal'}</b></div>` : ''}`;
   }
@@ -399,7 +402,7 @@ async function pageMarket(id, params) {
       return;
     }
     if (!me) {
-      panel.innerHTML = `<h2>Negociar</h2><p class="sub">Crie sua conta e ganhe 1.000 Fichas para começar.</p>
+      panel.innerHTML = `<h2>Negociar</h2><p class="sub">Crie sua conta e ganhe ${F(cfg.start_balance)} Fichas para começar.</p>
         <a class="btn btn-primary btn-block" href="#/entrar">Entrar ou cadastrar</a>`;
       return;
     }
@@ -536,7 +539,7 @@ async function pagePortfolio() {
         <div class="card stat"><div class="lbl">Rendimento recebido</div><div class="val">${F(p.interest_total)}</div></div>
         <div class="card stat"><div class="lbl">Rendimento do mês (a receber)</div><div class="val">${F(p.interest_accrued)}</div></div>
       </div>
-      <p class="small muted">Rendimento de ${nf(p.interest_apy * 100, 2)}% ao ano sobre saldo + garantias + posições, calculado todo dia e pago no último dia do mês (saldo médio mínimo de 250 Fichas). Bônus e rendimento não contam como lucro.</p>
+      <p class="small muted">Rendimento de ${nf(p.interest_apy * 100, 2)}% ao ano sobre saldo + garantias + posições, calculado todo dia e pago no último dia do mês (saldo médio mínimo de ${F(cfg.interest_min_avg)} Fichas). Bônus e rendimento não contam como lucro.</p>
       <div class="card"><h2>Posições</h2>${p.positions.length ? `<div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Lado</th><th class="num">Contratos</th>
         <th class="num">Custo médio</th><th class="num">Preço atual</th><th class="num">Valor</th><th class="num">L/P</th><th class="num">Se acertar</th></tr></thead><tbody>
         ${p.positions.map(x => `<tr><td><a href="#/mercado/${x.market_id}" class="link">${esc(x.event_title)}${x.title !== x.event_title ? ' — ' + esc(x.title) : ''}</a></td>
@@ -616,7 +619,7 @@ async function pageAuth(params) {
     const reg = mode === 'register';
     const back = encodeURIComponent(returnTo && returnTo !== '#/entrar' ? returnTo : '#/');
     app.innerHTML = `<div class="card auth-box"><h2>${reg ? 'Criar conta' : 'Entrar'}</h2>
-      <p class="sub">${reg ? 'Ganhe 1.000 Fichas para começar.' : 'Bem-vindo de volta!'}</p>
+      <p class="sub">${reg ? `Ganhe ${F(cfg.start_balance)} Fichas para começar.` : 'Bem-vindo de volta!'}</p>
       ${prov.google ? `<a class="btn btn-google btn-block" href="/api/auth/google?voltar=${back}">${GOOGLE_SVG}<span>Continuar com Google</span></a>` : ''}
       ${prov.google ? '<div class="or"><span>ou com e-mail</span></div>' : ''}
       ${gErr ? `<div class="err">${esc(gErr)}</div>` : ''}
@@ -637,7 +640,7 @@ async function pageAuth(params) {
         if (r.mfa) { pageLoginCode(r.email); return; }
         await refreshMe();
         if (r.verify) { toast('Conta criada! Enviamos um código para o seu e-mail.'); location.hash = '#/verificar'; return; }
-        toast(reg ? 'Conta criada! Você ganhou 1.000 Fichas.' : 'Bem-vindo!'); location.hash = returnTo || '#/'; }
+        toast(reg ? `Conta criada! Você ganhou ${F(cfg.start_balance)} Fichas.` : 'Bem-vindo!'); location.hash = returnTo || '#/'; }
       catch (err) { $('#authErr').textContent = err.message; }
     };
   }
@@ -811,10 +814,11 @@ function pageReset(params) {
 async function pageAdmin() {
   if (!me?.is_admin) { app.innerHTML = '<div class="empty">Apenas administradores.</div>'; return; }
   const render = async () => {
-    const [events, stats, users, disputes] = await Promise.all([api('/events'), api('/admin/stats'), api('/admin/users'), api('/admin/disputes')]);
+    const [events, stats, users, disputes, ser] = await Promise.all([api('/events'), api('/admin/stats'), api('/admin/users'), api('/admin/disputes'), api('/series')]);
     const inAWeek = new Date(Date.now() + 7 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
     app.innerHTML = `
       <h1>Painel do administrador</h1>
+      <div class="admin-row" style="margin-bottom:14px"><a class="btn btn-ghost" href="#/admin/taxas">Séries e taxas</a><a class="btn btn-ghost" href="#/admin/parametros">Parâmetros da plataforma</a></div>
       <div class="stats">
         <div class="card stat"><div class="lbl">Usuários</div><div class="val">${nf(stats.users, 0)}</div></div>
         <div class="card stat"><div class="lbl">Negócios</div><div class="val">${nf(stats.trades, 0)}</div></div>
@@ -842,9 +846,10 @@ async function pageAdmin() {
             <div><label for="d">Encerramento</label><input id="d" type="datetime-local" required value="${inAWeek}"></div>
             <div><label for="src">Fonte oficial de resolução</label><input id="src" placeholder="Ex.: IBGE, CBF, INMET"></div>
             <div><label for="rec">Recorrência</label><select id="rec"><option value="none">Nenhuma</option><option value="daily">Diária</option><option value="weekly">Semanal</option></select></div>
-            <div><label for="tf">Taxa taker (%)</label><input id="tf" type="number" step="0.25" min="0" max="20" value="7"></div>
-            <div><label for="mf">Taxa maker (%)</label><input id="mf" type="number" step="0.25" min="0" max="20" value="0"></div>
-            <div><label for="pl">Limite de posição: perda máxima por pessoa (Fichas)</label><input id="pl" type="number" min="1" value="25000"></div>
+            <div><label for="ser">Série (define a taxa)</label><select id="ser"><option value="">Nenhuma: taxa própria</option>${ser.series.map(x => `<option value="${x.id}">${esc(x.title)} (${esc(x.ticker)}) · ×${nf(x.fee_multiplier, 2)}</option>`).join('')}</select></div>
+            <div class="ownfee"><label for="tf">Taxa taker (%)</label><input id="tf" type="number" step="0.25" min="0" max="20" value="7"></div>
+            <div class="ownfee"><label for="mf">Taxa maker (%)</label><input id="mf" type="number" step="0.25" min="0" max="20" value="0"></div>
+            <div><label for="pl">Limite de posição: perda máxima por pessoa (Fichas)</label><input id="pl" type="number" min="1" value="${cfg.default_max_loss / 100}"></div>
           </div>
           <div id="binFields"><label>Resultados <span class="muted">(deixe só 1 linha para uma pergunta Sim/Não; várias linhas = vários resultados ou faixas)</span></label>
           <div id="outs"></div>
@@ -858,7 +863,7 @@ async function pageAdmin() {
       </div>
       ${disputes.length ? `<div class="card section"><h2>Contestações abertas</h2>${disputes.map(d => `<div class="kv"><span><a class="link" href="#/mercado/${d.market_id}">${esc(d.event_title)}${d.title !== d.event_title ? ' — ' + esc(d.title) : ''}</a> · ${esc(d.name)}</span><b>${esc(d.reason)}</b></div>`).join('')}</div>` : ''}
       <div class="card section"><h2>Mercados</h2>
-        <div class="form-grid"><div><label for="stimer">Prazo de contestação antes de pagar (minutos; 0 = paga na hora)</label><input id="stimer" type="number" min="0" value="60"></div></div>
+        <div class="form-grid"><div><label for="stimer">Prazo de contestação antes de pagar (minutos; 0 = paga na hora)</label><input id="stimer" type="number" min="0" value="${Math.round(cfg.settlement_timer_seconds / 60)}"></div></div>
         <div class="table-wrap"><table>
         <thead><tr><th>Mercado</th><th>Situação</th><th class="num">Chance</th><th>Ações</th></tr></thead><tbody>
         ${events.flatMap(e => e.markets.map(m => `<tr><td><a href="#/mercado/${m.id}" class="link">${esc(e.title)}${e.markets.length > 1 ? ' — ' + esc(m.title) : ''}</a></td>
@@ -894,6 +899,7 @@ async function pageAdmin() {
       $('#ulist').innerHTML = userRows(await api('/admin/users?q=' + encodeURIComponent($('#uq').value))); bindUsers(); }, 250); };
     const syncKind = () => { const sc = $('#kind').value === 'scalar'; $('#scalarFields').hidden = !sc; $('#binFields').hidden = sc; };
     $('#kind').onchange = syncKind;
+    $('#ser').onchange = () => $$('.ownfee').forEach(el => el.hidden = !!$('#ser').value);
     const outs = $('#outs');
     const addOut = (title = '', price = 50) => {
       const row = document.createElement('div'); row.className = 'outrow';
@@ -924,7 +930,7 @@ async function pageAdmin() {
           title: $('#t').value, category: $('#c').value, close_at: new Date($('#d').value).toISOString(),
           source: $('#src').value, recurrence: $('#rec').value, taker_fee_rate: +$('#tf').value / 100, maker_fee_rate: +$('#mf').value / 100,
           max_loss_limit: +$('#pl').value, mutually_exclusive: $('#mx').checked, description: $('#desc').value, rules: $('#r').value,
-          outcomes: single ? [] : rows, initial_price: scalar ? +$('#ip').value : (rows[0]?.price || 50),
+          series_id: $('#ser').value || null, outcomes: single ? [] : rows, initial_price: scalar ? +$('#ip').value : (rows[0]?.price || 50),
           kind: scalar ? 'scalar' : 'binary', floor_value: $('#fl').value, cap_value: $('#cp').value, unit: $('#un').value } });
         toast('Evento criado!'); location.hash = '#/evento/' + r.id;
       } catch (err) { $('#adminErr').textContent = err.message; }
@@ -952,7 +958,7 @@ async function pageAdmin() {
             await api(`/admin/events/${b.dataset.ev}/markets`, { method: 'POST', body: { title, price: +price } });
             toast('Novo resultado criado.');
           }
-          const timer = Math.round(Math.max(0, Number($('#stimer')?.value ?? 60)) * 60);
+          const timer = Math.round(Math.max(0, Number($('#stimer')?.value ?? cfg.settlement_timer_seconds / 60)) * 60);
           if (act === 'finalize') { const r = await api(`/admin/markets/${id}/finalize`, { method: 'POST' }); toast(`Pago. ${r.winners} pessoa(s) receberam ${F(r.paid)} Fichas.`); }
           if (act === 'reject') { await api(`/admin/markets/${id}/disputes/reject`, { method: 'POST', body: { settlement_timer_seconds: timer } }); toast('Contestação rejeitada. O prazo recomeçou.'); }
           if (act === 'amend') {
@@ -974,6 +980,109 @@ async function pageAdmin() {
     });
   };
   current = { kind: 'admin', refresh: () => {} };
+  await render();
+}
+
+// ---------- admin: séries e taxas (modelo da Kalshi) ----------
+async function pageAdminFees() {
+  if (!me?.is_admin) { app.innerHTML = '<div class="empty">Apenas administradores.</div>'; return; }
+  current = { kind: 'admin' };
+  const render = async () => {
+    const [ser, changes, events] = await Promise.all([api('/series'), api('/admin/fee_changes'), api('/events')]);
+    const sName = id => { const x = ser.series.find(s => s.id === id); return x ? `${x.title} (${x.ticker})` : '—'; };
+    const typeOpts = (sel, blank) => (blank ? `<option value="">${blank}</option>` : '') + ser.fee_types.map(t => `<option value="${t.id}" ${t.id === sel ? 'selected' : ''}>${esc(t.label)}</option>`).join('');
+    const pend = changes.filter(c => !c.applied_at && !c.cancelled), done = changes.filter(c => c.applied_at || c.cancelled);
+    const what = c => c.series_id ? `Série ${esc(c.series_title)}` : `Evento: ${esc(c.event_title)}`;
+    const to = c => c.fee_type === null && c.fee_multiplier === null ? 'volta à taxa da série'
+      : `${c.fee_type ? esc(FEE_LABEL[c.fee_type]) : 'tipo da série'} · ${c.fee_multiplier != null ? '×' + nf(c.fee_multiplier, 2) : 'multiplicador da série'}`;
+    app.innerHTML = `<div class="crumbs"><a href="#/admin">Painel</a> › Séries e taxas</div>
+      <h1>Séries e taxas</h1>
+      <p class="muted">Como na Kalshi: cada <b>série</b> tem um tipo de taxa e um multiplicador M. Taker paga 7% × M × C × P × (1−P); no tipo "taker e maker pagam", o maker paga 1,75% × M. Um <b>evento</b> pode ter um ajuste próprio. Toda mudança pode valer <b>agora</b> ou numa <b>data marcada</b>, e fica no histórico. Eventos sem série e sem ajuste mantêm a taxa definida na criação.</p>
+      <div class="card section"><h2>Séries</h2>
+        <div class="table-wrap"><table><thead><tr><th>Série</th><th>Código</th><th>Tipo</th><th class="num">M</th><th class="num">Taker / maker</th><th class="num">Eventos</th></tr></thead><tbody>
+        ${ser.series.map(x => `<tr><td>${esc(x.title)}</td><td><code>${esc(x.ticker)}</code></td><td>${esc(FEE_LABEL[x.fee_type])}</td><td class="num">${nf(x.fee_multiplier, 2)}</td>
+          <td class="num">${nf(x.taker * 100, 2)}% / ${nf(x.maker * 100, 2)}%</td><td class="num">${x.events}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">Nenhuma série ainda.</td></tr>'}
+        </tbody></table></div>
+        <h3>Nova série</h3>
+        <form id="fSer" class="form-grid">
+          <div><label for="sT">Nome</label><input id="sT" required placeholder="Ex.: Futebol brasileiro"></div>
+          <div><label for="sK">Código</label><input id="sK" required placeholder="Ex.: FUTEBOL"></div>
+          <div><label for="sC">Categoria</label><select id="sC">${categories.map(c => `<option>${esc(c)}</option>`).join('')}</select></div>
+          <div><label for="sY">Tipo de taxa</label><select id="sY">${typeOpts('quadratic')}</select></div>
+          <div><label for="sM">Multiplicador (0 a 3)</label><input id="sM" type="number" step="0.05" min="0" max="3" value="1"></div>
+          <div style="align-self:end"><button class="btn btn-primary">Criar série</button></div>
+        </form></div>
+      <div class="card section"><h2>Mudar taxa</h2>
+        <form id="fChg">
+          <div class="form-grid">
+            <div><label for="cW">Onde</label><select id="cW"><option value="s">Numa série</option><option value="e">Num evento (ajuste)</option></select></div>
+            <div id="cSw"><label for="cS">Série</label><select id="cS">${ser.series.map(x => `<option value="${x.id}">${esc(x.title)} (${esc(x.ticker)})</option>`).join('')}</select></div>
+            <div id="cEw" hidden><label for="cE">Evento</label><select id="cE">${events.map(e => `<option value="${e.id}">${esc(e.title)}${e.series_id ? ' · ' + esc(sName(e.series_id)) : ''}</option>`).join('')}</select></div>
+            <div><label for="cY">Tipo de taxa</label><select id="cY">${typeOpts('quadratic', 'Igual ao da série')}</select></div>
+            <div><label for="cM">Multiplicador</label><input id="cM" type="number" step="0.05" min="0" max="3" placeholder="Igual ao da série"></div>
+            <div><label for="cD">Quando (vazio = agora)</label><input id="cD" type="datetime-local"></div>
+          </div>
+          <p class="small muted" id="cHint">Na série, informe tipo e multiplicador. No evento, deixe os dois vazios para tirar o ajuste e voltar à taxa da série.</p>
+          <button class="btn btn-primary">Salvar mudança</button><div class="err" id="cErr"></div>
+        </form></div>
+      <div class="card section"><h2>Colocar evento numa série</h2>
+        <form id="fAs" class="form-grid">
+          <div><label for="aE">Evento</label><select id="aE">${events.map(e => `<option value="${e.id}">${esc(e.title)} · ${esc(sName(e.series_id))}</option>`).join('')}</select></div>
+          <div><label for="aS">Série</label><select id="aS"><option value="">Nenhuma (mantém a taxa atual)</option>${ser.series.map(x => `<option value="${x.id}">${esc(x.title)} (${esc(x.ticker)})</option>`).join('')}</select></div>
+          <div style="align-self:end"><button class="btn">Salvar</button></div>
+        </form></div>
+      <div class="card section"><h2>Mudanças agendadas</h2>
+        ${pend.length ? pend.map(c => `<div class="kv"><span>${fmtDT(c.scheduled_at)} · ${what(c)}</span><b>${to(c)} <button class="btn btn-ghost btn-sm" data-cancel="${c.id}">Cancelar</button></b></div>`).join('') : '<p class="muted">Nenhuma.</p>'}</div>
+      <div class="card section"><h2>Histórico</h2>
+        ${done.length ? done.map(c => `<div class="kv"><span>${fmtDT(c.applied_at || c.scheduled_at)} · ${what(c)} · ${esc(c.created_by_name || '')}</span><b>${c.cancelled ? '<s>' + to(c) + '</s> (cancelada)' : to(c)}</b></div>`).join('') : '<p class="muted">Nenhuma mudança ainda.</p>'}</div>`;
+    const syncW = () => { const ev = $('#cW').value === 'e'; $('#cSw').hidden = ev; $('#cEw').hidden = !ev; $('#cY').value = ev ? '' : 'quadratic'; };
+    $('#cW').onchange = syncW;
+    $('#fSer').onsubmit = async e => { e.preventDefault();
+      try { await api('/admin/series', { method: 'POST', body: { title: $('#sT').value, ticker: $('#sK').value, category: $('#sC').value, fee_type: $('#sY').value, fee_multiplier: +$('#sM').value } });
+        toast('Série criada.'); render(); } catch (err) { toast(err.message); } };
+    $('#fChg').onsubmit = async e => { e.preventDefault();
+      const ev = $('#cW').value === 'e', when = $('#cD').value;
+      const body = ev ? { event_id: +$('#cE').value } : { series_id: +$('#cS').value };
+      body.fee_type = $('#cY').value || null; body.fee_multiplier = $('#cM').value === '' ? null : $('#cM').value;
+      if (when) body.scheduled_at = new Date(when).toISOString();
+      try { const r = await api('/admin/fee_changes', { method: 'POST', body });
+        toast(r.applied ? `Taxa aplicada em ${r.markets} mercado(s)${r.cancelled ? `; ${r.cancelled} ordem(ns) cancelada(s) por falta de saldo para a nova garantia` : ''}.` : `Mudança agendada para ${fmtDT(r.scheduled_at)}.`);
+        render(); } catch (err) { $('#cErr').textContent = err.message; } };
+    $('#fAs').onsubmit = async e => { e.preventDefault();
+      try { const r = await api(`/admin/events/${$('#aE').value}/series`, { method: 'POST', body: { series_id: $('#aS').value || null } });
+        toast(`Salvo. ${r.changed} mercado(s) com taxa atualizada.`); render(); } catch (err) { toast(err.message); } };
+    $$('[data-cancel]').forEach(b => b.onclick = async () => {
+      try { await api(`/admin/fee_changes/${b.dataset.cancel}/cancel`, { method: 'POST' }); toast('Mudança cancelada.'); render(); } catch (err) { toast(err.message); } });
+  };
+  await render();
+}
+
+// ---------- admin: parâmetros da plataforma ----------
+async function pageAdminSettings() {
+  if (!me?.is_admin) { app.innerHTML = '<div class="empty">Apenas administradores.</div>'; return; }
+  current = { kind: 'admin' };
+  const show = (s, v) => s.unit === 'fichas' ? nf(v / 100, 2) : s.unit === 'pct' ? nf(v * 100, 2) : String(v);
+  const unitLbl = { fichas: 'Fichas', pct: '%', seg: 'segundos' };
+  const render = async () => {
+    const r = await api('/admin/settings');
+    const byKey = Object.fromEntries(r.settings.map(s => [s.key, s]));
+    app.innerHTML = `<div class="crumbs"><a href="#/admin">Painel</a> › Parâmetros</div>
+      <h1>Parâmetros da plataforma</h1>
+      <p class="muted">Mudam na hora, sem mexer no código. Quem já tem conta continua com as Fichas iniciais que recebeu (o lucro no ranking é calculado contra esse valor). Toda mudança fica registrada abaixo.</p>
+      <form id="fSet" class="card section"><div class="form-grid">
+        ${r.settings.map(s => `<div><label for="p_${s.key}">${esc(s.label)} (${unitLbl[s.unit]})</label>
+          <input id="p_${s.key}" data-key="${s.key}" type="number" step="any" value="${show(s, s.value).replace(/\./g, '').replace(',', '.')}">
+          <div class="small muted">Padrão: ${show(s, s.default)}</div></div>`).join('')}
+      </div><button class="btn btn-primary" style="margin-top:12px">Salvar alterações</button><div class="err" id="pErr"></div></form>
+      <div class="card section"><h2>Histórico de mudanças</h2>
+        ${r.log.length ? r.log.map(l => { const s = byKey[l.key]; return `<div class="kv"><span>${fmtDT(l.created_at)} · ${esc(l.name || '')}</span><b>${esc(s?.label || l.key)}: ${s ? show(s, l.old_value) : l.old_value} → ${s ? show(s, l.new_value) : l.new_value}</b></div>`; }).join('') : '<p class="muted">Nenhuma mudança ainda.</p>'}</div>`;
+    $('#fSet').onsubmit = async e => { e.preventDefault();
+      const body = {};
+      for (const inp of $$('#fSet [data-key]')) { const s = byKey[inp.dataset.key]; if (inp.value !== '' && Number(inp.value) !== Number(show(s, s.value).replace(/\./g, '').replace(',', '.'))) body[s.key] = inp.value; }
+      if (!Object.keys(body).length) { toast('Nada mudou.'); return; }
+      try { const out = await api('/admin/settings', { method: 'POST', body }); cfg = await api('/config');
+        toast(`${out.changed} parâmetro(s) salvo(s).`); render(); } catch (err) { $('#pErr').textContent = err.message; } };
+  };
   await render();
 }
 
@@ -1005,13 +1114,14 @@ function pageHelp() {
     <h2>Combos</h2>
     <p>Junte de 2 a 10 previsões de eventos diferentes. O combo paga 100¢ por contrato se todas as pernas acertarem e 0 se qualquer uma errar. Você pede cotação e, como na Kalshi, qualquer participante pode cotar, além do formador automático. Você escolhe a melhor cotação e o lado: Sim (todas acertam) ou Não (alguma erra). Combos fechados com o formador automático podem ser vendidos de volta a ele; os fechados com outra pessoa ficam até o resultado.</p>
     <h2>Rendimento (APY)</h2>
-    <p>Como na Kalshi, seu saldo, suas garantias e suas posições rendem <b>3,5% ao ano</b>. O rendimento é calculado todo dia pelo valor da carteira e pago no último dia do mês, para quem teve saldo médio de pelo menos 250 Fichas. Rendimento não conta como lucro no ranking.</p>
+    <p>Como na Kalshi, seu saldo, suas garantias e suas posições rendem <b>${nf(cfg.interest_apy * 100, 2)}% ao ano</b>. O rendimento é calculado todo dia pelo valor da carteira e pago no último dia do mês, para quem teve saldo médio de pelo menos ${F(cfg.interest_min_avg)} Fichas. Rendimento não conta como lucro no ranking.</p>
     <h2>Garantia (colateral)</h2>
     <p>Ao colocar uma ordem limitada de compra, o valor máximo (preço × contratos) fica travado como garantia. Ao executar ou cancelar, o que sobrar volta para o seu saldo. Vendas de contratos que você já tem não travam garantia.</p>
     <h2>Taxas (fórmula da Kalshi)</h2>
     <p><code>taxa = arredondar_para_cima(taxa × C × P × (1 − P))</code>, com C = contratos e P = preço em Fichas (0,01 a 0,99).</p>
-    <ul><li><b>Taker</b> (executa na hora contra o livro): 7%. Ex.: 100 contratos a 50¢ → 1,75 Ficha.</li>
-      <li><b>Maker</b> (sua ordem estava no livro): 0% na maioria dos mercados; alguns podem ter taxa de maker.</li>
+    <ul><li><b>Taker</b> (executa na hora contra o livro): 7% × M. Ex.: com M = 1, 100 contratos a 50¢ → 1,75 Ficha.</li>
+      <li><b>Maker</b> (sua ordem estava no livro): 0% na maioria dos mercados; nas séries do tipo "taker e maker pagam", 1,75% × M.</li>
+      <li><b>M</b> é o multiplicador da <b>série</b> do mercado (padrão 1). Como na Kalshi, cada série tem seu tipo de taxa e multiplicador, um evento pode ter um ajuste próprio, e mudanças de taxa são anunciadas com data marcada. A página de cada mercado mostra a taxa que vale e as mudanças agendadas.</li>
       <li>Ordens que não executam e cancelamentos não pagam taxa.</li>
       <li>O arredondamento é feito <b>por ordem</b>: a taxa exata de todas as execuções da mesma ordem é somada e só o total é arredondado para cima.</li></ul>
     <h2>Eventos, resultados e faixas</h2>
@@ -1019,9 +1129,9 @@ function pageHelp() {
     <h2>Contratos escalares</h2>
     <p>Alguns mercados pagam de forma <b>proporcional</b> ao valor final, como na Kalshi. Ex.: "Selic no fim de 2027", com piso 8% e teto 16%. Se a Selic fechar em 12%, cada <b>Sim</b> recebe 50¢ e cada <b>Não</b> recebe 50¢. Abaixo do piso, o Sim recebe 0¢; acima do teto, 100¢. O preço do Sim mostra o valor que o mercado espera.</p>
     <h2>Bônus diário</h2>
-    <p>Todo dia você pode pegar <b>50 Fichas</b> de bônus no botão 🎁 do topo. O bônus não conta como lucro no ranking.</p>
+    <p>Todo dia você pode pegar <b>${F(cfg.daily_bonus)} Fichas</b> de bônus no botão 🎁 do topo. O bônus não conta como lucro no ranking.</p>
     <h2>Regras e limites</h2>
-    <ul><li><b>Limite de posição</b>: como na Kalshi, é a <b>perda máxima</b> que cada pessoa pode ter num mercado (padrão 25.000 Fichas), somando posições e garantias de ordens abertas.</li>
+    <ul><li><b>Limite de posição</b>: como na Kalshi, é a <b>perda máxima</b> que cada pessoa pode ter num mercado (padrão ${F(cfg.default_max_loss)} Fichas), somando posições e garantias de ordens abertas.</li>
       <li>Cada mercado tem <b>regras de resolução</b> e uma <b>fonte oficial</b>. O resultado pode ficar <b>em revisão</b> antes da liquidação.</li>
       <li>A negociação <b>encerra automaticamente</b> no horário; as ordens abertas são canceladas e as garantias devolvidas.</li>
       <li>A administração pode <b>pausar</b> um mercado em caso de problema.</li>
@@ -1077,6 +1187,8 @@ async function route() {
     else if (path === '/cotar') await pageQuoteRfqs();
     else if (path === '/redefinir') pageReset(params);
     else if (path === '/admin') await pageAdmin();
+    else if (path === '/admin/taxas') await pageAdminFees();
+    else if (path === '/admin/parametros') await pageAdminSettings();
     else app.innerHTML = '<div class="empty">Página não encontrada.</div>';
   } catch (e) { app.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   window.scrollTo(0, 0);
@@ -1084,7 +1196,7 @@ async function route() {
 
 window.addEventListener('hashchange', route);
 (async () => {
-  try { categories = await api('/categories'); await refreshMe(); } catch {}
+  try { [categories, cfg] = await Promise.all([api('/categories'), api('/config')]); await refreshMe(); } catch {}
   route(); connectStream(); renderSlipBar();
 })();
 
