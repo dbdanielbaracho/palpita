@@ -16,7 +16,7 @@
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (**público** hoje; tornar privado é decisão do dono, nas configurações do repositório no GitHub) |
 | **Hospedagem** | Railway (projeto `palpita`), com deploy automático a cada push na branch `main` |
-| **Site no ar** | https://palpita-production.up.railway.app |
+| **Site no ar** | **https://palpita.predibeacon.com** (domínio próprio). Endereço antigo, que continua funcionando: https://palpita-production.up.railway.app |
 | **Início** | 15/12/2026 |
 
 ### Aviso legal / regulatório
@@ -365,7 +365,12 @@ palpita/
 ## 6. Deploy
 
 - **Projeto Railway:** `palpita` (região sfo), com os serviços `palpita` (app, ligado ao GitHub `main`) e `Postgres`
-- **Endereço:** https://palpita-production.up.railway.app
+- **Endereço:** **https://palpita.predibeacon.com** (domínio próprio, ativo desde 15/12/2026). O endereço antigo https://palpita-production.up.railway.app continua funcionando.
+- **Domínio próprio:** o DNS do predibeacon.com fica na **Cloudflare**, com dois registros criados pelo dono:
+  - `CNAME palpita → k1dzs6hw.up.railway.app`, com **proxy desligado** (nuvem cinza, "DNS only")
+  - `TXT _railway-verify.palpita → railway-verify=…` (prova de posse para o Railway; pode ficar)
+  - Certificado https emitido pelo Railway (válido). A variável `APP_URL=https://palpita.predibeacon.com` faz os links do sistema, como o de troca de senha, usarem esse endereço.
+  - **Não apague o CNAME nem ligue a nuvem laranja** sem ajustar o SSL da Cloudflare para "Full".
 - Todo `git push` na `main` publica uma nova versão.
 - **Admin:** cadastre-se no site com o e-mail definido em `ADMIN_EMAIL` (o do dono). O menu **Admin** aparece no topo.
 - **Rodar no computador:**
@@ -466,7 +471,7 @@ Concluído nas v3.2 a v3.7: ~~pausa geral~~, ~~ordens em lote~~, ~~grupos de ord
 
 **Dependem do dono** (precisam de conta, compra ou decisão dele):
 - [ ] **Repositório público:** hoje qualquer pessoa pode ver o código. Tornar privado é uma opção nas configurações do repositório no GitHub
-- [ ] **Domínio próprio** (ex.: palpita.com.br): comprar o domínio e depois apontar o DNS para o Railway
+- [x] ~~**Domínio próprio**~~: feito em 15/12/2026, **palpita.predibeacon.com**
 - [ ] **E-mail automático de senha:** criar conta no Resend, verificar o domínio e colocar `RESEND_API_KEY` e `MAIL_FROM` no Railway
 - [ ] **Varredura de segurança StackHawk:** criar conta e fornecer a chave
 
