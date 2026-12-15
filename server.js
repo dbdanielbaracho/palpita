@@ -19,6 +19,9 @@ const PUBLIC_SITE = process.env.PUBLIC_SITE === 'true';
 const ENV_ALLOWED = (process.env.ALLOWED_EMAILS || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
 const IS_PROD = process.env.NODE_ENV === 'production';
 const BOT_ENABLED = process.env.BOT_ENABLED !== 'false';
+// v4.4: o robô e o formador de combos só agem se o admin ligar (Painel → Parâmetros). Padrão: desligados.
+const BOT_ON = () => BOT_ENABLED && !!settings.get('bot_enabled');
+const COMBO_BOT_ON = () => !!settings.get('combo_bot_enabled');
 // Parâmetros editáveis no painel (v4.0): bônus, Fichas iniciais, rendimento, combos e prazos ficam em settings.js
 const P = key => settings.get(key);
 const fichas = c => (c / 100).toLocaleString('pt-BR', { maximumFractionDigits: 2 });
@@ -471,7 +474,7 @@ function marketView(m, book) {
 
 app.get('/api/categories', (req, res) => res.json(CATEGORIES));
 // Parâmetros públicos (os textos do site usam estes valores, não números fixos)
-app.get('/api/config', (req, res) => res.json({ start_balance: P('start_balance'), daily_bonus: P('daily_bonus'), interest_enabled: !!P('interest_enabled'), interest_apy: P('interest_apy'),
+app.get('/api/config', (req, res) => res.json({ start_balance: P('start_balance'), daily_bonus: P('daily_bonus'), bot_enabled: BOT_ON(), combo_bot_enabled: COMBO_BOT_ON(), interest_enabled: !!P('interest_enabled'), interest_apy: P('interest_apy'),
   interest_min_avg: P('interest_min_avg'), default_max_loss: P('default_max_loss'), settlement_timer_seconds: P('settlement_timer_seconds') }));
 
 app.get('/api/events', wrap(async (req, res) => {
@@ -587,7 +590,7 @@ app.get('/api/markets/:id/quote', wrap(async (req, res) => {
 // ---------- ordens ----------
 const botTimers = new Map();
 function scheduleBot(marketId) {
-  if (!BOT_ENABLED || botTimers.has(marketId)) return;
+  if (!BOT_ON() || botTimers.has(marketId)) return;
   botTimers.set(marketId, setTimeout(async () => {
     botTimers.delete(marketId);
     const id = await bot.botId(pool);
@@ -812,7 +815,7 @@ async function combosWithValue(userId) {
     const payout = mine === 'YES' ? Number(c.payout) : (c.status === 'lost' ? 100 * c.qty : c.status === 'voided' ? (100 - c.price) * c.qty + myFee : c.status === 'sold' ? (100 - c.price) * c.qty : 0);
     const { user_id, maker_id, fee_payer, ...rest } = c;
     return { ...rest, my_side: mine, price: paid, fee: myFee, payout, fair: Math.round(fair * 1000) / 10,
-      value: c.status === 'open' ? Math.round(pf * 100 * c.qty) : 0, sellable: mine === 'YES' && c.status === 'open' && c.maker_id === botId,
+      value: c.status === 'open' ? Math.round(pf * 100 * c.qty) : 0, sellable: mine === 'YES' && c.status === 'open' && c.maker_id === botId && COMBO_BOT_ON(),
       won: mine === 'YES' ? c.status === 'won' : c.status === 'lost',
       legs: c.legs.map(l => ({ ...l, status: ch.get(l.market_id)?.view.status, outcome: ch.get(l.market_id)?.view.outcome })) };
   });
@@ -857,7 +860,9 @@ async function checkComboLimit(db, userId, legs, addCost) {
   if (used + addCost > P('combo_max_loss'))
     throw new HttpError(400, `Limite de perda máxima neste combo: ${(P('combo_max_loss') / 100).toLocaleString('pt-BR')} Fichas por pessoa.`);
 }
+const COMBO_BOT_OFF_MSG = 'O formador automático de combos está desligado. Use "Pedir cotação" para outras pessoas cotarem este combo.';
 app.post('/api/combos/quote', auth, wrap(async (req, res) => {
+  if (!COMBO_BOT_ON()) throw new HttpError(400, COMBO_BOT_OFF_MSG);
   const qty = int(req.body.qty);
   if (!qty || qty < 1 || qty > 100000) throw new HttpError(400, 'Quantidade inválida.');
   const { legs, ch } = await validateLegs(req.body.legs);
@@ -875,6 +880,7 @@ app.post('/api/combos/:id/sell-quote', auth, wrap(async (req, res) => {
   const c = (await pool.query(`SELECT * FROM combos WHERE id=$1 AND user_id=$2 AND status='open'`, [int(req.params.id), req.user.id])).rows[0];
   if (!c) throw new HttpError(404, 'Combo aberto não encontrado.');
   if (c.maker_id !== await bot.botId(pool)) throw new HttpError(400, 'Este combo foi fechado com outro participante. Ele fica até o resultado.');
+  if (!COMBO_BOT_ON()) throw new HttpError(400, 'O formador automático de combos está desligado: este combo fica até o resultado.');
   const ch = await chancesFor(c.legs.map(l => l.market_id));
   const fair = comboFair(c.legs, ch);
   const price = Math.min(99, Math.max(0, Math.floor(fair * 100 * (1 - P('combo_spread')) - 1)));
@@ -894,6 +900,7 @@ app.post('/api/combos/accept', auth, wrap(async (req, res) => {
     if (!q || q.used) throw new HttpError(400, 'Cotação inválida ou já usada.');
     if (new Date(q.expires_at) <= new Date()) throw new HttpError(400, 'A cotação venceu. Peça uma nova.');
     await client.query('UPDATE combo_quotes SET used=TRUE WHERE id=$1', [q.id]);
+    if (!COMBO_BOT_ON()) throw new HttpError(400, COMBO_BOT_OFF_MSG);
     const botId = await bot.botId(pool);
     if (q.side === 'BUY') {
       const ms = (await client.query('SELECT id, status, paused, under_review, close_at FROM markets WHERE id = ANY($1)', [q.legs.map(l => l.market_id)])).rows;
@@ -968,8 +975,10 @@ app.post('/api/rfqs', auth, wrap(async (req, res) => {
     if (open.length >= RFQ_MAX_OPEN) throw new HttpError(400, `No máximo ${RFQ_MAX_OPEN} pedidos de cotação abertos ao mesmo tempo.`);
     const row = (await client.query(`INSERT INTO rfqs (user_id, legs, legs_key, qty, expires_at) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
       [req.user.id, JSON.stringify(legs), legsKey(legs), qty, new Date(Date.now() + RFQ_SECONDS * 1000)])).rows[0];
-    const b = botRfqQuote(comboFair(legs, ch));
-    await client.query(`INSERT INTO rfq_quotes (rfq_id, maker_id, yes_bid, no_bid) VALUES ($1,$2,$3,$4)`, [row.id, await bot.botId(pool), b.yes_bid, b.no_bid]);
+    if (COMBO_BOT_ON()) {
+      const b = botRfqQuote(comboFair(legs, ch));
+      await client.query(`INSERT INTO rfq_quotes (rfq_id, maker_id, yes_bid, no_bid) VALUES ($1,$2,$3,$4)`, [row.id, await bot.botId(pool), b.yes_bid, b.no_bid]);
+    }
     return row;
   });
   broadcast({ type: 'rfq', id: r.id });
@@ -1046,6 +1055,7 @@ app.post('/api/rfqs/:id/accept', auth, wrap(async (req, res) => {
     if (r.status !== 'open') throw new HttpError(400, 'Este pedido de cotação não está mais aberto.');
     const q = (await client.query(`SELECT * FROM rfq_quotes WHERE id=$1 AND rfq_id=$2 AND status='open' FOR UPDATE`, [int(req.body.quoteId), r.id])).rows[0];
     if (!q) throw new HttpError(400, 'Esta cotação não está mais disponível.');
+    if (!COMBO_BOT_ON() && q.maker_id === await bot.botId(pool)) throw new HttpError(400, 'A cotação do formador automático foi retirada. Escolha outra cotação.');
     const bid = side === 'YES' ? q.no_bid : q.yes_bid;           // o formador compra o lado oposto
     if (!bid) throw new HttpError(400, 'O formador não cotou este lado.');
     const price = 100 - bid;                                      // preço de quem pede, pelo lado escolhido
@@ -1075,8 +1085,8 @@ app.post('/api/rfqs/:id/accept', auth, wrap(async (req, res) => {
 }));
 
 // ---------- rendimento (APY), igual à Kalshi: sobre saldo + posições, diário, pago no fim do mês ----------
-async function portfolioValueAll() {
-  const users = (await pool.query('SELECT id, balance FROM users WHERE is_bot=FALSE')).rows;
+async function portfolioValueAll(bots = false) {
+  const users = (await pool.query('SELECT id, balance FROM users WHERE is_bot=$1', [bots])).rows;
   const resv = new Map((await pool.query(`SELECT user_id, SUM(reserved)::bigint AS r FROM orders WHERE status='open' GROUP BY user_id`)).rows.map(r => [r.user_id, r.r]));
   const pos = (await pool.query(`SELECT user_id, market_id, yes_qty, no_qty FROM positions WHERE yes_qty>0 OR no_qty>0`)).rows;
   const ch = await chancesFor([...new Set(pos.map(p => p.market_id))]);
@@ -1135,6 +1145,83 @@ async function interestCatchUp() {
   for (let i = 0; i < 40 && day <= y; i++) { await runInterestDay(day); day = new Date(new Date(day + 'T12:00:00Z').getTime() + 864e5).toISOString().slice(0, 10); }
 }
 
+// ---------- proteção da plataforma (v4.4): só intermediar, nunca perder ----------
+// Receita = taxas pagas por pessoas (não pelo robô) em mercados não anulados + taxas de combos não desfeitos.
+// Mercado anulado devolve as taxas, então elas saem da receita. Resultado do robô = valor da conta dele − base.
+async function platformResult() {
+  const botId = await bot.botId(pool);
+  const q = async (sql, p = []) => Number((await pool.query(sql, p)).rows[0].v || 0);
+  const feesTrades = await q(`SELECT COALESCE(SUM(CASE WHEN t.taker_user<>$1 THEN t.taker_fee ELSE 0 END + CASE WHEN t.maker_user<>$1 THEN t.maker_fee ELSE 0 END),0)::bigint AS v
+    FROM trades t JOIN markets m ON m.id=t.market_id WHERE m.status<>'voided'`, [botId]);
+  const feesCombos = await q(`SELECT COALESCE(SUM(fee),0)::bigint AS v FROM combos WHERE status<>'voided' AND COALESCE(fee_payer, user_id)<>$1`, [botId]);
+  const revenue = feesTrades + feesCombos;
+  const botVal = (await portfolioValueAll(true)).find(u => u.id === botId)?.value ?? 0;
+  const baseRow = (await pool.query(`SELECT value FROM meta WHERE key='bot_baseline'`)).rows[0];
+  const baseline = baseRow ? Number(baseRow.value) : null;
+  const botPnl = baseline === null ? 0 : botVal - baseline;
+  const interestPaid = await q('SELECT COALESCE(SUM(interest_total),0)::bigint AS v FROM users WHERE is_bot=FALSE');
+  const bonusIssued = await q('SELECT COALESCE(SUM(bonus_total),0)::bigint AS v FROM users WHERE is_bot=FALSE');
+  const cap = P('bot_loss_cap_pct');
+  return { revenue, fees_trades: feesTrades, fees_combos: feesCombos, bot_value: botVal, bot_baseline: baseline, bot_pnl: botPnl,
+    bot_loss_limit: Math.floor(cap * revenue), bot_loss_cap_pct: cap, bot_on: BOT_ON(), combo_bot_on: COMBO_BOT_ON(),
+    interest_paid: interestPaid, bonus_issued: bonusIssued, net: revenue + botPnl - interestPaid };
+}
+// Tira o robô do livro: cancela as ofertas dele e retira as cotações automáticas de combos ainda abertas.
+async function withdrawBot(reason) {
+  const botId = await bot.botId(pool);
+  if (!botId) return 0;
+  const n = await tx(async client => {
+    await engine.lock(client);
+    const open = (await client.query(`SELECT * FROM orders WHERE user_id=$1 AND status='open' FOR UPDATE`, [botId])).rows;
+    for (const o of open) await engine.cancelOrderRow(client, o, reason);
+    await client.query(`UPDATE rfq_quotes SET status='expired' WHERE maker_id=$1 AND status='open'`, [botId]);
+    await client.query(`UPDATE combo_quotes SET used=TRUE WHERE used=FALSE AND expires_at>NOW()`);
+    return open.length;
+  });
+  broadcast({ type: 'events' });
+  return n;
+}
+async function afterProtectionChange(changed) {
+  const keys = new Set(changed.map(c => c.key));
+  if (!keys.has('bot_enabled') && !keys.has('combo_bot_enabled')) return;
+  // A base de comparação do robô é gravada na primeira vez que ele é ligado (o resultado conta a partir dali)
+  if (P('bot_enabled') || P('combo_bot_enabled')) {
+    const botId = await bot.botId(pool);
+    const v = (await portfolioValueAll(true)).find(u => u.id === botId)?.value ?? 0;
+    await pool.query(`INSERT INTO meta (key, value) VALUES ('bot_baseline', $1) ON CONFLICT (key) DO NOTHING`, [String(v)]);
+  }
+  if (!P('bot_enabled')) await withdrawBot('mm_off');
+  else if (BOT_ENABLED) bot.refreshAll(pool).then(() => broadcast({ type: 'events' })).catch(() => {});
+  if (!P('combo_bot_enabled')) {
+    const botId = await bot.botId(pool);
+    await pool.query(`UPDATE rfq_quotes SET status='expired' WHERE maker_id=$1 AND status='open'`, [botId]);
+  }
+}
+// Trava: se o robô (ordens + combos) perder mais que o limite (% da receita), os dois são desligados sozinhos.
+async function enforceBotLossCap() {
+  if (!P('bot_enabled') && !P('combo_bot_enabled')) return null;
+  const r = await platformResult();
+  if (r.bot_baseline === null || r.bot_pnl >= -r.bot_loss_limit) return null;
+  const changed = await tx(client => settings.setMany(client, { bot_enabled: 0, combo_bot_enabled: 0 }, null));
+  settings.applyCache(changed);
+  await afterProtectionChange(changed);
+  const admins = (await pool.query('SELECT id FROM users WHERE is_admin=TRUE')).rows;
+  for (const a of admins) await pool.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)',
+    [a.id, `Proteção da plataforma: o robô perdeu ${fichas(-r.bot_pnl)} Fichas, acima do limite de ${fichas(r.bot_loss_limit)} Fichas. O robô e o formador de combos foram desligados.`, '#/admin/parametros']);
+  console.log('Proteção: robô desligado por perda', r.bot_pnl);
+  return r;
+}
+app.get('/api/admin/revenue', auth, adminOnly, wrap(async (req, res) => {
+  const r = await platformResult();
+  const botId = await bot.botId(pool);
+  const days = (await pool.query(`SELECT to_char((t.created_at AT TIME ZONE 'America/Sao_Paulo')::date,'YYYY-MM-DD') AS day,
+      COALESCE(SUM(CASE WHEN t.taker_user<>$1 THEN t.taker_fee ELSE 0 END + CASE WHEN t.maker_user<>$1 THEN t.maker_fee ELSE 0 END),0)::bigint AS fees,
+      COALESCE(SUM(t.qty),0) AS volume
+    FROM trades t JOIN markets m ON m.id=t.market_id WHERE m.status<>'voided' AND t.created_at > NOW() - INTERVAL '30 days'
+    GROUP BY 1 ORDER BY 1 DESC`, [botId])).rows.map(d => ({ day: d.day, fees: Number(d.fees), volume: Number(d.volume) }));
+  res.json({ ...r, days });
+}));
+
 // ---------- administrador ----------
 app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
   const b = req.body;
@@ -1185,7 +1272,7 @@ app.post('/api/admin/events', auth, adminOnly, wrap(async (req, res) => {
     if (seriesId) await engine.refreshEventFees(client, ev.rows[0].id); // com série, a taxa vem da série (as digitadas são ignoradas)
     return ev.rows[0].id;
   });
-  if (BOT_ENABLED) bot.refreshAll(pool).then(() => broadcast({ type: 'events' }));
+  if (BOT_ON()) bot.refreshAll(pool).then(() => broadcast({ type: 'events' }));
   res.json({ ok: true, id });
 }));
 
@@ -1273,6 +1360,7 @@ app.post('/api/admin/settings', auth, adminOnly, wrap(async (req, res) => {
   if (!Object.keys(values).length) throw new HttpError(400, 'Nada para mudar.');
   const changed = await tx(client => settings.setMany(client, values, req.user.id));
   settings.applyCache(changed);
+  await afterProtectionChange(changed);
   res.json({ ok: true, changed: changed.length, settings: settings.list() });
 }));
 
@@ -1281,7 +1369,7 @@ app.post('/api/admin/exchange/pause', auth, adminOnly, wrap(async (req, res) => 
   const resume = req.body.resume_at ? new Date(req.body.resume_at) : null;
   if (resume && isNaN(resume)) throw new HttpError(400, 'Horário de volta inválido.');
   const r = await tx(client => engine.setExchangePause(client, !!req.body.paused, resume));
-  if (!r.paused && BOT_ENABLED) bot.refreshAll(pool).catch(() => {});
+  if (!r.paused && BOT_ON()) bot.refreshAll(pool).catch(() => {});
   broadcast({ type: 'events' }); res.json({ ok: true, ...r, ...(await engine.exchangeStatus(pool)) });
 }));
 app.post('/api/admin/markets/:id/close', auth, adminOnly, wrap(async (req, res) => {
@@ -1335,7 +1423,7 @@ app.post('/api/admin/markets/:id/structure', auth, adminOnly, wrap(async (req, r
 }));
 app.post('/api/admin/markets/:id/floor', auth, adminOnly, wrap(async (req, res) => {
   const r = await tx(client => engine.raiseFloor(client, int(req.params.id), req.body.settlement_floor));
-  if (BOT_ENABLED) scheduleBot(int(req.params.id));
+  if (BOT_ON()) scheduleBot(int(req.params.id));
   broadcast({ type: 'market', id: int(req.params.id) }); res.json({ ok: true, ...r });
 }));
 // Faixa ou resultado criado sob demanda num evento que já existe (como as faixas novas da Kalshi)
@@ -1365,7 +1453,7 @@ app.post('/api/admin/events/:id/markets', auth, adminOnly, wrap(async (req, res)
     await engine.refreshEventFees(client, evId);
     return nm.rows[0].id;
   });
-  if (BOT_ENABLED) scheduleBot(id);
+  if (BOT_ON()) scheduleBot(id);
   broadcast({ type: 'events' }); res.status(201).json({ ok: true, id });
 }));
 app.post('/api/admin/markets/:id/void', auth, adminOnly, wrap(async (req, res) => {
@@ -1467,6 +1555,8 @@ async function scheduler() {
     // 0a) Mudanças de taxa agendadas (como as fee changes da Kalshi)
     const fc = await tx(async client => { await engine.lock(client); return engine.applyDueFeeChanges(client); });
     if (fc.length) { console.log('Mudanças de taxa aplicadas:', fc.map(c => c.id).join(', ')); broadcast({ type: 'events' }); }
+    // 0a2) Proteção da plataforma: trava de perda do robô
+    await enforceBotLossCap();
     // 0b) Rendimento diário (APY)
     await interestCatchUp();
     // 0b2) Pedidos de cotação (RFQ) vencidos
@@ -1512,12 +1602,10 @@ async function scheduler() {
 
 init().then(async () => {
   await settings.load(pool);
-  app.listen(PORT, () => console.log(`Palpita v4.3 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v4.4 rodando na porta ${PORT}`));
   setInterval(scheduler, Number(process.env.SCHEDULER_MS) || 30000); scheduler();
-  if (BOT_ENABLED) {
-    await bot.refreshAll(pool);
-    setInterval(() => bot.refreshAll(pool).then(() => broadcast({ type: 'events' })), 90000);
-  }
+  if (BOT_ON()) await bot.refreshAll(pool);
+  setInterval(() => { if (BOT_ON()) bot.refreshAll(pool).then(() => broadcast({ type: 'events' })).catch(() => {}); }, 90000);
 }).catch(e => { console.error('Falha ao iniciar:', e); process.exit(1); });
 
 module.exports = app;

@@ -161,3 +161,50 @@ test('conta nova recebe as Fichas iniciais atuais; o lucro é medido contra o qu
   const notes = await W('/notifications');
   assert.ok(notes._data.some(n => /taxa de maker subiu/.test(n.text)));
 });
+
+// ---------- v4.4: proteção da plataforma (só intermediar, nunca perder) ----------
+test('padrão seguro: robô e formador de combos desligados; RFQ só com cotações de pessoas', async () => {
+  const cfg = await U('/config');
+  assert.equal(cfg.bot_enabled, false); assert.equal(cfg.combo_bot_enabled, false); assert.equal(cfg.interest_enabled, false);
+  const ev = await U('/events');
+  const a = ev._data.find(e => e.markets.some(m => m.id === MK)), b = ev._data.find(e => e.markets.some(m => m.id === LEGACY));
+  assert.ok(a && b && a.id !== b.id);
+  const q = await U('/combos/quote', 'POST', { qty: 1, legs: [{ marketId: MK, side: 'YES' }, { marketId: LEGACY, side: 'YES' }] });
+  assert.equal(q.status, 400); assert.match(q.error, /desligado/);
+  const r = await U('/rfqs', 'POST', { qty: 1, legs: [{ marketId: MK, side: 'YES' }, { marketId: LEGACY, side: 'YES' }] });
+  assert.ok(r.id); assert.equal(r._data.status, 'open'); assert.equal(r.quotes.length, 0); // nenhuma cotação da plataforma
+  await U(`/rfqs/${r.id}`, 'DELETE');
+});
+
+test('resultado da Palpita: receita só de taxas pagas por pessoas; sem robô, nada a perder', async () => {
+  assert.equal((await U('/admin/revenue')).status, 403);
+  const rv = await ADM('/admin/revenue');
+  assert.ok(rv.fees_trades > 0);
+  assert.equal(rv.revenue, rv.fees_trades + rv.fees_combos);
+  assert.equal(rv.bot_baseline, null); assert.equal(rv.bot_pnl, 0);
+  assert.equal(rv.net, rv.revenue); // sem robô e sem rendimento, o resultado é a própria receita
+  assert.ok(Array.isArray(rv.days));
+});
+
+test('trava: com perda máxima 0%, o robô de combos é desligado sozinho quando perde', async () => {
+  assert.equal((await ADM('/admin/settings', 'POST', { combo_bot_enabled: 1, bot_loss_cap_pct: 0 })).changed, 1);
+  assert.notEqual((await ADM('/admin/revenue')).bot_baseline, null);
+  const legs = [{ marketId: MK, side: 'YES' }, { marketId: LEGACY, side: 'YES' }];
+  const q = await U('/combos/quote', 'POST', { qty: 10, legs });
+  assert.ok(q.quoteId, JSON.stringify(q));
+  assert.equal((await U('/combos/accept', 'POST', { quoteId: q.quoteId })).ok, true);
+  // os dois resultados dão Sim: o combo paga quem comprou e a plataforma (do outro lado) perde
+  for (const id of [MK, LEGACY]) {
+    await ADM(`/admin/markets/${id}/close`, 'POST');
+    assert.equal((await ADM(`/admin/markets/${id}/settle`, 'POST', { outcome: 'YES', settlement_timer_seconds: 0 })).status, 200);
+  }
+  await sleep(5000);
+  const cfg = await U('/config');
+  assert.equal(cfg.combo_bot_enabled, false);
+  const rv = await ADM('/admin/revenue');
+  assert.ok(rv.bot_pnl < 0);
+  const notes = await ADM('/notifications');
+  assert.ok(notes._data.some(n => /Proteção da plataforma/.test(n.text)));
+  const log = (await ADM('/admin/settings')).log;
+  assert.ok(log.some(l => l.key === 'combo_bot_enabled' && l.new_value === 0 && l.name === null)); // desligado pelo sistema
+});

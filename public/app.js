@@ -36,7 +36,7 @@ function addLeg(leg) {
 }
 const TIF_LBL = { gtc: 'Até cancelar', ioc: 'Imediata ou cancela', fok: 'Tudo ou nada' };
 const REASON_LBL = { user: 'cancelada por você', expired: 'venceu', self_trade: 'autonegociação', ioc: 'resto cancelado (imediata)', fok: 'tudo ou nada',
-  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração', bot_refresh: 'renovação do formador', exchange_paused: 'pausa geral', order_group: 'limite do grupo de ordens', market_voided: 'mercado anulado', floor_raised: 'piso de liquidação subiu', fee_change: 'taxa de maker subiu', tick_size_change: 'mudança na grade de preço' };
+  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração', bot_refresh: 'renovação do formador', exchange_paused: 'pausa geral', order_group: 'limite do grupo de ordens', market_voided: 'mercado anulado', floor_raised: 'piso de liquidação subiu', fee_change: 'taxa de maker subiu', tick_size_change: 'mudança na grade de preço', mm_off: 'robô desligado' };
 
 async function toggleWatch(eventId, on) {
   if (!me) { location.hash = '#/entrar'; return; }
@@ -1101,21 +1101,33 @@ async function pageAdminSettings() {
   const field = s => s.unit === 'bool'
     ? `<div style="grid-column:1/-1"><label class="check" style="display:flex;gap:10px;align-items:center;font-weight:600">
         <input type="checkbox" id="p_${s.key}" data-key="${s.key}" style="width:auto" ${s.value ? 'checked' : ''}> ${esc(s.label)}</label>
-        <div class="small muted">Desligado (padrão): ninguém recebe rendimento e o assunto some do site. Ligado: saldo, garantias e posições rendem a taxa abaixo, calculada todo dia e paga no último dia do mês.</div></div>`
+        <div class="small muted">${esc(s.help)}</div></div>`
     : `<div><label for="p_${s.key}">${esc(s.label)} (${unitLbl[s.unit]})</label>
           <input id="p_${s.key}" data-key="${s.key}" type="number" step="any" value="${show(s, s.value).replace(/\./g, '').replace(',', '.')}">
           <div class="small muted">Padrão: ${show(s, s.default)}</div></div>`;
   const render = async () => {
-    const r = await api('/admin/settings');
+    const [r, rv] = await Promise.all([api('/admin/settings'), api('/admin/revenue')]);
     const byKey = Object.fromEntries(r.settings.map(s => [s.key, s]));
+    const safe = !rv.bot_on && !rv.combo_bot_on && !byKey.interest_enabled.value;
     app.innerHTML = `<div class="crumbs"><a href="#/admin">Painel</a> › Parâmetros</div>
       <h1>Parâmetros da plataforma</h1>
       <p class="muted">Mudam na hora, sem mexer no código. Quem já tem conta continua com as Fichas iniciais que recebeu (o lucro no ranking é calculado contra esse valor). Toda mudança fica registrada abaixo.</p>
+      <div class="card section"><h2>Resultado da Palpita</h2>
+        <p class="${safe ? 'pos' : 'neg'}" style="font-weight:600">${safe ? 'Modo intermediário: a Palpita só cobra taxas e não fica do outro lado de ninguém. Não há como perder.' : 'Atenção: há opções ligadas em que a Palpita usa Fichas próprias e pode perder (robô, formador de combos ou rendimento).'}</p>
+        <div class="kv"><span>Receita de taxas (negócios)</span><b>${F(rv.fees_trades)}</b></div>
+        <div class="kv"><span>Receita de taxas (combos)</span><b>${F(rv.fees_combos)}</b></div>
+        <div class="kv"><span>Resultado do robô e do formador de combos</span><b class="${cls(rv.bot_pnl)}">${rv.bot_baseline === null ? 'nunca ligado' : SF(rv.bot_pnl)}</b></div>
+        <div class="kv"><span>Rendimento pago</span><b>${F(rv.interest_paid)}</b></div>
+        <div class="kv"><span>Resultado líquido</span><b class="${cls(rv.net)}">${SF(rv.net)}</b></div>
+        ${rv.bot_on || rv.combo_bot_on ? `<div class="kv"><span>Trava: o robô é desligado sozinho se perder mais que</span><b>${F(rv.bot_loss_limit)} Fichas</b></div>` : ''}
+        <p class="small muted">Taxas de mercados anulados não contam (foram devolvidas). Bônus diário distribuído até hoje: ${F(rv.bonus_issued)} Fichas (promoção, fora do resultado).</p>
+        ${rv.days.length ? `<div class="table-wrap"><table><thead><tr><th>Dia</th><th class="num">Contratos</th><th class="num">Taxas</th></tr></thead><tbody>${rv.days.map(d => `<tr><td>${d.day.split('-').reverse().join('/')}</td><td class="num">${nq(d.volume)}</td><td class="num">${F(d.fees)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      </div>
       <form id="fSet" class="card section"><div class="form-grid">
         ${r.settings.map(field).join('')}
       </div><button class="btn btn-primary" style="margin-top:12px">Salvar alterações</button><div class="err" id="pErr"></div></form>
       <div class="card section"><h2>Histórico de mudanças</h2>
-        ${r.log.length ? r.log.map(l => { const s = byKey[l.key]; return `<div class="kv"><span>${fmtDT(l.created_at)} · ${esc(l.name || '')}</span><b>${esc(s?.label || l.key)}: ${s ? show(s, l.old_value) : l.old_value} → ${s ? show(s, l.new_value) : l.new_value}</b></div>`; }).join('') : '<p class="muted">Nenhuma mudança ainda.</p>'}</div>`;
+        ${r.log.length ? r.log.map(l => { const s = byKey[l.key]; return `<div class="kv"><span>${fmtDT(l.created_at)} · ${esc(l.name || 'Sistema (proteção automática)')}</span><b>${esc(s?.label || l.key)}: ${s ? show(s, l.old_value) : l.old_value} → ${s ? show(s, l.new_value) : l.new_value}</b></div>`; }).join('') : '<p class="muted">Nenhuma mudança ainda.</p>'}</div>`;
     $('#fSet').onsubmit = async e => { e.preventDefault();
       const body = {};
       for (const inp of $$('#fSet [data-key]')) {
@@ -1145,7 +1157,7 @@ function pageHelp() {
       <li><b>Ordem limitada</b>: você escolhe o preço; o que não executar fica no livro esperando. <b>A mercado</b>: executa na hora com as melhores ofertas disponíveis.</li>
       <li>Prioridade: melhor preço primeiro; no mesmo preço, a ordem mais antiga.</li>
       <li>Se você tem Sim e compra Não (ou o contrário), os pares se fecham e você recebe 100¢ por par na hora.</li>
-      <li>Um <b>formador de mercado</b> automático mantém ofertas dos dois lados para sempre haver com quem negociar.</li></ul>
+      ${cfg.bot_enabled ? '<li>Um <b>formador de mercado</b> automático mantém ofertas dos dois lados para sempre haver com quem negociar.</li>' : '<li>A Palpita só intermedia: ela nunca compra nem vende contra você. As ofertas do livro são de outras pessoas.</li>'}</ul>
     <h2>Tipos e opções de ordem (iguais aos da Kalshi)</h2>
     <ul><li><b>Validade</b>: "até cancelar" (fica no livro), "imediata ou cancela" (executa o que der e cancela o resto) ou "tudo ou nada" (executa inteira ou nada).</li>
       <li><b>Vencimento</b>: uma ordem "até cancelar" pode ter hora para vencer sozinha.</li>
@@ -1156,7 +1168,7 @@ function pageHelp() {
       <li><b>Alterar ordem</b>: diminuir a quantidade no mesmo preço mantém o lugar na fila; mudar o preço ou aumentar cria uma ordem nova.</li>
       <li><b>Cancelar se pausar</b>: se o mercado for pausado, só as ordens marcadas assim são canceladas; as outras esperam a volta.</li></ul>
     <h2>Combos</h2>
-    <p>Junte de 2 a 10 previsões de eventos diferentes. O combo paga 100¢ por contrato se todas as pernas acertarem e 0 se qualquer uma errar. Você pede cotação e, como na Kalshi, qualquer participante pode cotar, além do formador automático. Você escolhe a melhor cotação e o lado: Sim (todas acertam) ou Não (alguma erra). Combos fechados com o formador automático podem ser vendidos de volta a ele; os fechados com outra pessoa ficam até o resultado.</p>
+    <p>Junte de 2 a 10 previsões de eventos diferentes. O combo paga 100¢ por contrato se todas as pernas acertarem e 0 se qualquer uma errar. Você pede cotação e, como na Kalshi, qualquer participante pode cotar${cfg.combo_bot_enabled ? ', além do formador automático' : ''}. Você escolhe a melhor cotação e o lado: Sim (todas acertam) ou Não (alguma erra). ${cfg.combo_bot_enabled ? 'Combos fechados com o formador automático podem ser vendidos de volta a ele; os fechados com outra pessoa ficam até o resultado.' : 'O combo fica até o resultado.'}</p>
     ${cfg.interest_enabled ? `<h2>Rendimento (APY)</h2>
     <p>Como na Kalshi, seu saldo, suas garantias e suas posições rendem <b>${nf(cfg.interest_apy * 100, 2)}% ao ano</b>. O rendimento é calculado todo dia pelo valor da carteira e pago no último dia do mês, para quem teve saldo médio de pelo menos ${F(cfg.interest_min_avg)} Fichas. Rendimento não conta como lucro no ranking.</p>` : ''}
     <h2>Garantia (colateral)</h2>

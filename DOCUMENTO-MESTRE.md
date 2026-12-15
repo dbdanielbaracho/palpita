@@ -124,6 +124,22 @@ Na Kalshi a taxa não é fixa: cada **série** tem `fee_type` e `fee_multiplier`
 - **Onde ver:** a página do mercado mostra a taxa, a origem (série ou ajuste), o multiplicador e as mudanças agendadas. API pública: `GET /api/series`, `GET /api/series/:ticker`, `GET /api/series/fee_changes?series_ticker=&show_historical=true`, `GET /api/events/fee_changes`.
 - **Painel → Séries e taxas:** criar série, mudar taxa (agora ou com data), colocar evento numa série, cancelar mudança agendada, histórico com quem fez.
 
+### 2.6.3 Modo intermediário: a Palpita não perde (v4.4, decisão do dono)
+A Palpita deve **só intermediar e ganhar as taxas**, sem nunca ficar do outro lado de ninguém. Por padrão:
+
+| Parâmetro (Painel → Parâmetros) | Padrão | O que faz |
+|---|---|---|
+| Robô formador de mercado ligado (`bot_enabled`) | **Desligado** | Ligado: o robô deixa ofertas com Fichas da plataforma e pode perder. Também exige `BOT_ENABLED` diferente de `false` no Railway |
+| Formador automático de combos ligado (`combo_bot_enabled`) | **Desligado** | Desligado: combos só com cotação de pessoas ("Pedir cotação"); combos já fechados com a plataforma ficam até o resultado e não podem ser vendidos de volta |
+| Perda máxima do robô e do formador de combos (`bot_loss_cap_pct`) | **0% da receita** | Trava automática: se o resultado do robô passar de −(% × receita de taxas), os dois são desligados sozinhos, as ofertas do robô são canceladas (motivo "robô desligado") e os admins recebem aviso. O desligamento fica no histórico como "Sistema (proteção automática)" |
+| Rendimento das Fichas (APY) ligado (`interest_enabled`) | **Desligado** | Ver 2.9.3 |
+
+- **Por que a Palpita não perde no livro:** toda ordem trava garantia total; quem acerta recebe o dinheiro de quem errou, nunca da plataforma. A Palpita fica só com as taxas.
+- **Resultado da Palpita** (topo de Painel → Parâmetros, e `GET /api/admin/revenue`): receita de taxas pagas por pessoas (negócios + combos; mercados anulados não contam porque as taxas voltam), resultado do robô desde a primeira vez que foi ligado (`meta.bot_baseline`), rendimento pago e resultado líquido, além das taxas por dia nos últimos 30 dias. Uma faixa verde confirma o "modo intermediário" quando nada que pode perder está ligado.
+- **Ao desligar o robô:** as ofertas dele saem do livro na hora; posições que ele já tinha continuam até o resultado (não há como desfazê-las sem outra pessoa do outro lado).
+- **Bônus diário e Fichas iniciais** são promoção em Fichas virtuais e ficam fora do resultado (o painel mostra o total distribuído). Para zerar, basta pôr 0 nos parâmetros.
+- **Sem o robô, mercados novos podem começar sem ofertas** até alguém deixar ordens no livro. Formas de atrair liquidez sem a plataforma perder (formadores designados com desconto de taxa, prêmio pago só com a receita) ficaram para depois.
+
 ### 2.6.2 Parâmetros da plataforma (v4.0)
 Valores que antes estavam fixos no código agora ficam na tabela `settings` e mudam no **Painel → Parâmetros**, com histórico (`settings_changes`: valor antigo, novo, quem e quando). Valem na hora, sem novo deploy:
 
@@ -574,6 +590,7 @@ Concluído nas v3.2 a v3.7: ~~pausa geral~~, ~~ordens em lote~~, ~~grupos de ord
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 | 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
+| 15/12/2026 | **4.4** | **Modo intermediário (a Palpita não perde):** robô formador de mercado e formador automático de combos viram parâmetros, desligados por padrão; trava automática de perda do robô (% da receita, padrão 0%); "Resultado da Palpita" no painel com receita de taxas por dia e resultado líquido; RFQ sem cotação da plataforma quando desligado; textos do site se ajustam. 58 + 6 + 15 testes. |
 | 15/12/2026 | **4.3** | **Rendimento (APY) virou opção do administrador, desligado por padrão:** chave liga/desliga em Painel → Parâmetros (com histórico); desligado, nada acumula nem é pago e o assunto some do site; `POST /api/admin/interest/run` recusa enquanto estiver desligado. 58 + 6 + 12 testes. |
 | 15/12/2026 | **4.2** | **Frações de contrato e décimos de centavo, como a Kalshi:** quantidades de 0,01 em 0,01 contrato, 10 grades de preço por mercado (botão "Grade" no Admin), arredondamento de varejo da Kalshi com sobra guardada na ordem e devolvida em centavos inteiros, cancelamento `tick_size_change` ao mudar a grade. Migração v12→v13 com cópia das tabelas e conferência dos totais. O backup do Railway não foi possível (só no plano Pro). 57 + 6 + 12 testes. |
 | 15/12/2026 | **4.1** | **Site fechado, a pedido do dono:** tudo pede login (API e tempo real), só convidados criam conta (Admin → Convidados; vale também para o "Continuar com Google"), contas existentes continuam entrando, fora das buscas (`noindex` e `robots.txt`). `PUBLIC_SITE=true` reabre. 53 testes. |

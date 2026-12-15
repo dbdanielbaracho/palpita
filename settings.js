@@ -10,7 +10,14 @@ const envNum = (name, def) => {
 const DEFS = {
   start_balance:           { label: 'Fichas ao criar a conta', unit: 'fichas', def: 100000, min: 0, max: 100000000 },
   daily_bonus:             { label: 'Bônus diário', unit: 'fichas', def: 5000, min: 0, max: 10000000 },
-  interest_enabled:        { label: 'Rendimento das Fichas (APY) ligado', unit: 'bool', def: 0, min: 0, max: 1 },
+  // Proteção da plataforma (v4.4): por padrão a Palpita só intermedeia e nunca fica do outro lado de ninguém.
+  bot_enabled:             { label: 'Robô formador de mercado ligado', unit: 'bool', def: 0, min: 0, max: 1,
+    help: 'Desligado (padrão): a Palpita não compra nem vende; só pessoas negociam entre si. Ligado: o robô deixa ofertas dos dois lados com Fichas da plataforma e pode perder.' },
+  combo_bot_enabled:       { label: 'Formador automático de combos ligado', unit: 'bool', def: 0, min: 0, max: 1,
+    help: 'Desligado (padrão): combos só com cotação de outras pessoas ("Pedir cotação"). Ligado: a plataforma cota e fica com o outro lado do combo, e pode perder.' },
+  bot_loss_cap_pct:        { label: 'Perda máxima do robô e do formador de combos (% da receita de taxas)', unit: 'pct', def: 0, min: 0, max: 1 },
+  interest_enabled:        { label: 'Rendimento das Fichas (APY) ligado', unit: 'bool', def: 0, min: 0, max: 1,
+    help: 'Desligado (padrão): ninguém recebe rendimento e o assunto some do site. Ligado: saldo, garantias e posições rendem a taxa abaixo, calculada todo dia e paga no último dia do mês.' },
   interest_apy:            { label: 'Rendimento ao ano (APY)', unit: 'pct', def: envNum('INTEREST_APY', 0.035), min: 0, max: 0.5 },
   interest_min_avg:        { label: 'Saldo médio mínimo para render', unit: 'fichas', def: 25000, min: 0, max: 100000000 },
   combo_spread:            { label: 'Margem do formador nos combos', unit: 'pct', def: 0.05, min: 0, max: 0.5 },
@@ -33,7 +40,7 @@ async function load(pool) {
 }
 
 function list() {
-  return Object.entries(DEFS).map(([key, d]) => ({ key, label: d.label, unit: d.unit, value: cache[key], default: d.def, min: d.min, max: d.max }));
+  return Object.entries(DEFS).map(([key, d]) => ({ key, label: d.label, unit: d.unit, help: d.help || '', value: cache[key], default: d.def, min: d.min, max: d.max }));
 }
 
 // Converte o valor digitado no painel (Fichas, %, segundos) para o valor guardado

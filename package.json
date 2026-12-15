@@ -1,6 +1,6 @@
 {
   "name": "palpita",
-  "version": "4.3.0",
+  "version": "4.4.0",
   "description": "Palpita \u2014 plataforma de mercados de previs\u00e3o com Fichas virtuais",
   "main": "server.js",
   "scripts": {

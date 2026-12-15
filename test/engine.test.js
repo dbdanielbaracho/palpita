@@ -32,6 +32,8 @@ test('cadastro e saldo inicial', async () => {
   assert.equal((await C('/register', 'POST', { name: 'Carla', email: `c${s}@t.com`, password: '123456' })).ok, true);
   assert.equal(await bal(B), 100000);
   assert.equal((await A('/me')).user.is_admin, true);
+  // v4.4: o formador automático de combos vem desligado (a Palpita só intermedia); os testes de combo usam ele ligado
+  assert.equal((await A('/admin/settings', 'POST', { combo_bot_enabled: 1 })).changed, 1);
 });
 
 test('ordem limitada fica no livro com colateral travado', async () => {
