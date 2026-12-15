@@ -511,10 +511,14 @@ async function voidMarket(client, marketId, reason = '') {
   await client.query(`UPDATE markets SET status='voided', outcome=NULL, under_review=FALSE, paused=FALSE, settled_at=NOW() WHERE id=$1`, [marketId]);
   const combos = (await client.query(`SELECT * FROM combos WHERE status='open' AND legs @> $1::jsonb`, [JSON.stringify([{ market_id: marketId }])])).rows;
   for (const c of combos) {
-    await moveBalance(client, c.user_id, c.price * c.qty + Number(c.fee));
-    await moveBalance(client, c.maker_id, (100 - c.price) * c.qty);
-    await client.query(`UPDATE combos SET status='voided', payout=$2, closed_at=NOW() WHERE id=$1`, [c.id, c.price * c.qty + Number(c.fee)]);
-    await notify(client, c.user_id, `Seu combo #${c.id} foi desfeito porque uma das pernas foi anulada. Você recebeu de volta ${((c.price * c.qty + Number(c.fee)) / 100).toFixed(2)} Fichas.`, '#/carteira');
+    // Cada lado recebe de volta o que pagou; a taxa volta para quem pagou (quem pediu a cotação).
+    const payer = c.fee_payer || c.user_id;
+    const back = { [c.user_id]: c.price * c.qty, [c.maker_id]: (100 - c.price) * c.qty };
+    back[payer] = (back[payer] || 0) + Number(c.fee);
+    for (const [uid, v] of Object.entries(back)) await moveBalance(client, Number(uid), v);
+    await client.query(`UPDATE combos SET status='voided', payout=$2, closed_at=NOW() WHERE id=$1`, [c.id, back[c.user_id]]);
+    for (const uid of [c.user_id, c.maker_id])
+      await notify(client, uid, `O combo #${c.id} foi desfeito porque uma das pernas foi anulada. Você recebeu de volta ${(back[uid] / 100).toFixed(2)} Fichas.`, '#/carteira');
   }
   return { refunded, people, combos: combos.length };
 }
@@ -774,6 +778,8 @@ async function settleCombos(client, marketId) {
     await client.query(`UPDATE combos SET status=$2, payout=$3, closed_at=NOW() WHERE id=$1`, [c.id, won ? 'won' : 'lost', won ? pool : 0]);
     await notify(client, c.user_id, won ? `Seu combo #${c.id} acertou todas as pernas! Você recebeu ${(pool / 100).toFixed(2)} Fichas.`
       : `Seu combo #${c.id} não acertou todas as pernas.`, '#/carteira');
+    await notify(client, c.maker_id, won ? `O combo #${c.id}, em que você ficou com o Não, acertou todas as pernas.`
+      : `O combo #${c.id}, em que você ficou com o Não, errou uma perna. Você recebeu ${(pool / 100).toFixed(2)} Fichas.`, '#/carteira');
     n++;
   }
   return n;

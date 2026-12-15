@@ -601,3 +601,58 @@ test('faixa ou resultado criado sob demanda em evento existente', async () => {
   assert.equal((await A(`/admin/events/${r.id}/markets`, 'POST', { title: 'acima de 20' })).status, 400);
   assert.equal((await B(`/admin/events/${r.id}/markets`, 'POST', { title: 'Outra' })).status, 403);
 });
+
+test('RFQ de combo: vários formadores cotam, quem pede aceita a melhor e o formador fica com o outro lado', async () => {
+  const l1 = await freshMarket('RFQ perna um?'), l2 = await freshMarket('RFQ perna dois?');
+  const legs = [{ marketId: l1, side: 'YES' }, { marketId: l2, side: 'YES' }];
+  const r = await B('/rfqs', 'POST', { qty: 10, legs });
+  assert.equal(r.status, 'open'); assert.equal(r.quotes.length, 1);          // o formador automático já cota
+  assert.equal((await B('/rfqs', 'POST', { qty: 10, legs })).status, 409);   // um pedido aberto por combo
+  const auto = r.quotes[0];
+  assert.ok(auto.yes_bid + auto.no_bid <= 100);
+  // validações da Kalshi: um lado pode ser 0, os dois não; soma até 100¢; não cota o próprio pedido
+  assert.equal((await C(`/rfqs/${r.id}/quotes`, 'POST', { yes_bid: 0, no_bid: 0 })).status, 400);
+  assert.equal((await C(`/rfqs/${r.id}/quotes`, 'POST', { yes_bid: 60, no_bid: 50 })).status, 400);
+  assert.equal((await B(`/rfqs/${r.id}/quotes`, 'POST', { no_bid: 80 })).status, 400);
+  // o formador C cota e depois substitui a cotação; só a última vale e ele só vê a dele
+  assert.ok((await C(`/rfqs/${r.id}/quotes`, 'POST', { yes_bid: 20, no_bid: 70 })).id);
+  const cq = await C(`/rfqs/${r.id}/quotes`, 'POST', { yes_bid: 20, no_bid: auto.no_bid + 3 });
+  const forC = (await C('/rfqs?role=maker'))._data.find(x => x.id === r.id);
+  assert.equal(forC.quotes, undefined); assert.equal(forC.my_quote.no_bid, auto.no_bid + 3);
+  const mine = await B(`/rfqs/${r.id}`);
+  assert.equal(mine.quotes.length, 2); assert.equal(mine.quotes[0].id, cq.id);  // melhor preço primeiro
+  const price = 100 - (auto.no_bid + 3);
+  const b0 = await bal(B), c0 = await bal(C);
+  const acc = await B(`/rfqs/${r.id}/accept`, 'POST', { quoteId: cq.id, side: 'YES' });
+  assert.equal(acc.ok, true); assert.equal(acc.price, price);
+  const fee = Math.ceil(0.07 * 10 * price * (100 - price) / 100);
+  assert.equal(await bal(B), b0 - price * 10 - fee);
+  assert.equal(await bal(C), c0 - (100 - price) * 10);
+  assert.equal((await B(`/rfqs/${r.id}/accept`, 'POST', { quoteId: cq.id })).status, 400); // já executado
+  const cc = (await C('/combos'))._data.find(x => x.id === acc.comboId);
+  assert.equal(cc.my_side, 'NO'); assert.equal(cc.price, 100 - price); assert.equal(cc.sellable, false);
+  assert.equal((await B(`/combos/${acc.comboId}/sell-quote`, 'POST')).status, 400); // fechado com outra pessoa
+  await settle(l1, { outcome: 'NO' });                                        // uma perna errou: o Não ganha
+  assert.equal(await bal(C), c0 + price * 10);
+  assert.equal((await C('/combos'))._data.find(x => x.id === acc.comboId).won, true);
+});
+
+test('RFQ: quem pede pode ficar com o Não; pedido cancelado não aceita cotação', async () => {
+  const l1 = await freshMarket('RFQ nao perna um?'), l2 = await freshMarket('RFQ nao perna dois?');
+  const legs = [{ marketId: l1, side: 'YES' }, { marketId: l2, side: 'NO' }];
+  const r = await C('/rfqs', 'POST', { qty: 4, legs });
+  const q = await B(`/rfqs/${r.id}/quotes`, 'POST', { yes_bid: 30 });          // B só cota comprar o Sim
+  assert.equal((await C(`/rfqs/${r.id}/accept`, 'POST', { quoteId: q.id, side: 'YES' })).status, 400); // lado não cotado
+  const b0 = await bal(B), c0 = await bal(C);
+  const acc = await C(`/rfqs/${r.id}/accept`, 'POST', { quoteId: q.id, side: 'NO' });
+  assert.equal(acc.price, 70);
+  assert.equal(await bal(C), c0 - 280 - Math.ceil(0.07 * 4 * 70 * 30 / 100));
+  assert.equal(await bal(B), b0 - 120);
+  assert.equal((await B('/combos'))._data.find(x => x.id === acc.comboId).my_side, 'YES');
+  await settle(l1, { outcome: 'YES' }); await settle(l2, { outcome: 'NO' });   // todas acertaram: B (Sim) recebe
+  assert.equal(await bal(B), b0 + 280);
+  const r2 = await C('/rfqs', 'POST', { qty: 2, legs: [{ marketId: await freshMarket('RFQ canc um?'), side: 'YES' }, { marketId: await freshMarket('RFQ canc dois?'), side: 'YES' }] });
+  const q2 = await B(`/rfqs/${r2.id}/quotes`, 'POST', { no_bid: 50 });
+  assert.equal((await C(`/rfqs/${r2.id}`, 'DELETE')).ok, true);
+  assert.equal((await C(`/rfqs/${r2.id}/accept`, 'POST', { quoteId: q2.id })).status, 400);
+});

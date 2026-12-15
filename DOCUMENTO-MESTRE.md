@@ -11,7 +11,7 @@
 |---|---|
 | **Nome** | Palpita (nome provisório) |
 | **O que é** | Plataforma de mercados de previsão que reproduz a **lógica de negócio da Kalshi** (livro de ofertas, ordens, taxas, eventos, liquidação), com marca e visual próprios |
-| **Versão atual** | **3.6** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
+| **Versão atual** | **3.7** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
 | **Moeda** | Somente **Fichas virtuais**: não podem ser compradas nem trocadas por dinheiro ou prêmios |
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (**público** hoje; tornar privado é decisão do dono, nas configurações do repositório no GitHub) |
@@ -135,13 +135,21 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 ### 2.9.2 Combos (como os "Combos" da Kalshi)
 - Junta de **2 a 10 pernas** (Sim ou Não) de **eventos diferentes** num contrato só. Mercados escalares não entram.
 - Paga **100¢ por contrato se todas as pernas acertarem** e 0 se qualquer uma errar.
-- **Cotação (RFQ):** o formador de mercado cota o preço, válido por **15 segundos** e de uso único. Preço = chance de todas acertarem (produto das chances) + 5% de margem + 1¢. Como na Kalshi, o usuário é sempre o tomador (taker).
+- **Pedido de cotação (RFQ) aberto a todos (v3.7, como na Kalshi):** quem monta o combo pede cotação e **qualquer participante pode cotar**, além do formador automático, que cota na hora (chance de todas acertarem + 5% de margem + 1¢).
+  - Cada cotação traz `yes_bid` (quanto o formador paga pelo Sim do combo) e `no_bid` (quanto paga pelo Não), sempre para a **quantidade toda**. Um dos dois pode ser 0 (não cota aquele lado), os dois não; a soma não pode passar de 100¢. Preço de 1 em 1¢.
+  - Uma nova cotação do mesmo formador **substitui** a anterior. Cada formador só vê a própria cotação; quem pediu vê todas, da melhor para a pior, sem saber quem cotou (só "Formador automático" ou "Formador 1, 2…").
+  - Quem pediu **aceita um lado** de uma cotação: ficar com o Sim custa 100 − `no_bid`; ficar com o Não custa 100 − `yes_bid`. O formador fica com o lado oposto e paga o próprio lance. Quem pediu paga a taxa de taker; o formador não paga taxa.
+  - Um pedido aberto por combo por pessoa (repetido dá erro 409, como na Kalshi); até 5 pedidos abertos ao mesmo tempo; o pedido vale 5 minutos ou até ser aceito ou cancelado. *Decisões do Palpita: a Kalshi não publica a validade nem o número máximo de pedidos.*
+  - **Confirmação:** na Kalshi, depois do aceite o formador tem 3 s para confirmar (combos) e a execução sai 1 s depois. *Adaptado no Palpita:* as cotações são **firmes**, ou seja, quem cota já se compromete ao enviar e o negócio fecha no aceite. Motivo: ninguém confirma em 3 s pela tela, e quem cota pode retirar ou trocar a cotação a qualquer momento antes do aceite.
+  - O formador precisa ter saldo para o lance no aceite; se não tiver, quem pediu recebe o aviso e escolhe outra cotação. O limite de perda de combos vale também para o formador (pessoa).
+- **Cotação rápida (API antiga):** `/api/combos/quote` continua funcionando: o formador automático cota o Sim, válido por **15 segundos** e de uso único.
 - **Taxa:** a mesma fórmula de taker sobre o preço do combo.
 - **Garantia:** quem compra paga preço × contratos; o formador trava (100 − preço) × contratos. As duas partes juntas garantem os 100¢.
-- **Vender antes do fim:** o formador cota a recompra (chance atual − 5% − 1¢), também válida por 15 s.
+- **Vender antes do fim:** em combos fechados com o formador automático, ele cota a recompra (chance atual − 5% − 1¢), válida por 15 s. Combos fechados com outra pessoa ficam até o resultado.
+- **Os dois lados na carteira:** a carteira mostra os combos em que a pessoa ficou com o Sim e os em que ficou com o Não, com o valor atual de cada lado. Ranking e rendimento contam os dois lados.
 - **Liquidação automática:** quando uma perna é liquidada, os combos que a contêm são verificados. Uma perna errada = combo perdido na hora; todas certas = pagamento na hora.
 - **Limite de perda:** cada pessoa pode ter no máximo **25.000 Fichas** de custo em combos abertos com as mesmas pernas. *Decisão do Palpita: a Kalshi não publica o limite de combos.*
-- **Perna anulada:** o Palpita não anula mercados, então não há regra para isso. (A Kalshi não documenta o que acontece com o combo nesse caso.)
+- **Perna anulada:** o combo é desfeito e cada lado recebe de volta o que pagou; a taxa volta para quem a pagou. *Decisão do Palpita: a Kalshi não documenta esse caso.*
 
 ### 2.9.3 Rendimento (APY), como na Kalshi
 - **3,5% ao ano** (variável `INTEREST_APY`), sobre **saldo + garantias de ordens + posições + combos**, avaliados pelo último preço.
@@ -152,9 +160,9 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 
 ### 2.10 Comparação final com a Kalshi
 
-**Igual à Kalshi:** contrato de 100¢; preço de 1¢ a 99¢; livro de ofertas com prioridade preço-tempo; compras de Sim × compras de Não; preço do maker; netting; garantia total; todos os tipos e opções de ordem da seção 2.3; proteção contra autonegociação; alterar e diminuir ordem; taxa taker 7% e maker configurável (ex.: 1,75%) com arredondamento por ordem; limite de posição por perda máxima (25.000); ciclo de vida (liquida só depois de encerrar); eventos com vários resultados, faixas e exclusividade; escalares; combos com cotação (RFQ), em que o usuário é sempre o tomador; rendimento sobre saldo e posições; pausa; revisão; encerramento automático; recorrência; API.
+**Igual à Kalshi:** contrato de 100¢; preço de 1¢ a 99¢; livro de ofertas com prioridade preço-tempo; compras de Sim × compras de Não; preço do maker; netting; garantia total; todos os tipos e opções de ordem da seção 2.3; proteção contra autonegociação; alterar e diminuir ordem; taxa taker 7% e maker configurável (ex.: 1,75%) com arredondamento por ordem; limite de posição por perda máxima (25.000); ciclo de vida (liquida só depois de encerrar); eventos com vários resultados, faixas e exclusividade; escalares; combos com pedido de cotação aberto a vários formadores (RFQ), com lances de Sim e de Não, substituição e escolha do lado; rendimento sobre saldo e posições; pausa; revisão; encerramento automático; recorrência; API.
 
-**Decisões do Palpita onde a Kalshi não documenta a regra:** reserva da taxa de maker (2.4), cálculo de preço do formador de mercado (2.9), limite de combos (2.9.2) e combo com perna anulada (2.8).
+**Decisões do Palpita onde a Kalshi não documenta a regra:** reserva da taxa de maker (2.4), cálculo de preço do formador de mercado (2.9), limite de combos (2.9.2), combo com perna anulada (2.9.2) e validade e número máximo de pedidos de cotação (2.9.2).
 
 **Adaptado (de propósito):**
 | Kalshi | Palpita | Motivo |
@@ -162,7 +170,7 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 | Dólar e dinheiro real | Fichas virtuais | Proibido no Brasil para esses temas (seção 1) |
 | Bônus de cadastro em dinheiro | 1.000 Fichas + 50 Fichas/dia | Moeda virtual |
 | Rendimento pago pelo banco parceiro | Rendimento em Fichas, criado pela plataforma | Não há banco nem dinheiro |
-| Cotações de combo por vários formadores profissionais | Um formador automático | Não há formadores externos |
+| O formador confirma a cotação aceita em até 3 s e a execução sai 1 s depois | Cotações firmes: fecha no aceite | Ninguém confirma em 3 s pela tela; quem cota pode retirar antes do aceite |
 
 **Ainda diferente** (exigiria mudar a unidade básica do sistema, com risco alto para pouco ganho):
 | Kalshi | Palpita |
@@ -178,7 +186,7 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 | **Grupos de ordens** (limite de contratos para um conjunto de ordens) | **Feito na v3.3** |
 | **Ordens em lote** (várias ordens em uma chamada da API) | **Feito na v3.2** (até 20 por chamada, cada uma com seu resultado) |
 | **Limites de liquidação** e mercados com faixas criadas sob demanda | **Feito na v3.6** (piso de liquidação em escalares; novo resultado ou faixa num evento aberto) |
-| Vários formadores cotando o mesmo combo (RFQ aberto) | Um formador automático |
+| Vários formadores cotando o mesmo combo (RFQ aberto) | **Feito na v3.7** (qualquer participante cota; quem pede escolhe a cotação e o lado) |
 | **Pausa geral da bolsa** (manutenção) | **Feito na v3.2** (com horário previsto de volta) |
 | Frações de contrato e décimos de centavo | Contratos inteiros, 1¢ |
 
@@ -250,10 +258,11 @@ palpita/
 ### Banco de dados (criado/migrado automaticamente ao iniciar)
 | Tabela | Conteúdo |
 |---|---|
+| `rfqs`, `rfq_quotes` | pedidos de cotação de combo e as cotações de cada formador (v9); `combos` ganhou `rfq_id` e `fee_payer` |
 | `markets.settlement_floor` | piso de liquidação (v8) |
 | `disputes` | contestações de resultado (v7); `markets` ganhou `determined_at` e `settle_after` |
 | `order_groups`, `order_group_fills` | grupos de ordens e as execuções dos últimos 15 segundos (v6) |
-| `meta` | versão do esquema (atual: 8); também guarda a pausa geral (`trading_paused`, `trading_resume_at`) |
+| `meta` | versão do esquema (atual: 9); também guarda a pausa geral (`trading_paused`, `trading_resume_at`) |
 | `users` | nome, e-mail, hash da senha, saldo (centavos), admin, robô |
 | `api_keys` | hash da chave, prefixo, último uso |
 | `events` | título, descrição, categoria, exclusivo |
@@ -269,7 +278,7 @@ palpita/
 | `watchlist` | favoritos de cada usuário |
 | `portfolio_daily` | valor diário da carteira de cada usuário e rendimento do dia |
 | `combo_quotes` | cotações de combo (compra e venda), validade de 15 s, uso único |
-| `combos` | combos: pernas, contratos, preço, taxa, situação (aberto, acertou, errou, vendido) e pagamento |
+| `combos` | combos: quem tem o Sim (`user_id`) e quem tem o Não (`maker_id`), pernas, contratos, preço do Sim, taxa e quem a pagou, situação (aberto, acertou, errou, vendido, desfeito) e pagamento |
 
 **Migrações:** v1→v2 recriou o banco (estrutura incompatível). **v4→v5 só acrescenta** a coluna `bot_fair` (preço justo do formador). **v3→v4 só acrescenta**: opções de ordem (validade, vencimento, só maker, só reduzir, custo máximo, id do cliente, autonegociação, cancelar ao pausar), taxa acumulada por ordem, motivo do cancelamento, limite por perda máxima, rendimento e combos. **v2→v3 também só acrescenta** colunas e tabelas, sem apagar nada: tipo de mercado, piso/teto/unidade, valor apurado, pagamento do Sim, bônus, redefinição de senha e favoritos. Também cria o mercado escalar de exemplo da Selic, uma única vez.
 
@@ -310,7 +319,12 @@ palpita/
 | POST | `/api/combos/quote` | cotação de combo `{qty, legs:[{marketId, side}]}` |
 | POST | `/api/combos/:id/sell-quote` | cotação de recompra |
 | POST | `/api/combos/accept` | aceitar cotação `{quoteId}` |
-| GET | `/api/combos` | combos do usuário com valor atual |
+| GET | `/api/combos` | combos do usuário (lado Sim ou Não) com valor atual |
+| POST | `/api/rfqs` | pedir cotação de combo a todos `{qty, legs:[{marketId, side}]}` (201; 409 se já houver um aberto para o mesmo combo) |
+| GET | `/api/rfqs` · `/api/rfqs?role=maker` · `/api/rfqs/:id` | seus pedidos com as cotações recebidas · pedidos de outros para cotar (com a sua cotação) · um pedido |
+| POST/DELETE | `/api/rfqs/:id/quotes` | cotar `{yes_bid, no_bid}` (substitui a anterior) · retirar a sua cotação |
+| POST | `/api/rfqs/:id/accept` | aceitar `{quoteId, side: YES\|NO}` (o lado com que quem pediu fica) |
+| DELETE | `/api/rfqs/:id` | cancelar o seu pedido |
 | POST/DELETE | `/api/orders/batched` | ordens em lote: `{orders:[...]}` cria até 20 (resposta 201 com uma entrada por ordem, com `error` se falhou); `{ids:[...]}` cancela até 20 |
 | POST/GET | `/api/order_groups` · `/api/order_groups/:id` | grupos de ordens: criar `{contracts_limit}`, listar, ver |
 | PUT | `/api/order_groups/:id/trigger`, `/reset`, `/limit` | disparar (cancela tudo), reiniciar, mudar o limite `{contracts_limit}` |
@@ -365,6 +379,9 @@ palpita/
 ---
 
 ## 7. Testes realizados
+
+### v3.7 (15/12/2026): 52 testes automáticos, todos passando
+Novos: pedido de cotação com vários formadores (cotação automática na hora, pedido repetido recusado com 409, lados zerados e soma acima de 100¢ recusados, não cota o próprio pedido, cotação substituída, formador só vê a própria, melhor cotação primeiro, aceite cobra quem pediu e o formador, pedido executado não aceita de novo, combo com outra pessoa não é vendido ao robô, formador com o Não recebe quando uma perna erra) e quem pede ficando com o Não (lado não cotado recusado, pagamento a quem ficou com o Sim, pedido cancelado não aceita cotação).
 
 ### v3.6 (15/12/2026): 50 testes automáticos, todos passando
 Novos: piso de liquidação (crédito na hora, preços fora do piso recusados, garantia menor e devolvida, piso só sobe, pagamento final com valor − piso, soma zero) e resultado criado sob demanda (negocia na hora, nome repetido recusado, só admin).
@@ -445,6 +462,7 @@ Testes da versão com formador automático (LMSR). Ver histórico.
 Concluído na v2.1: ~~recuperação de senha~~, ~~bônus diário~~, ~~gráfico de profundidade e por período~~, ~~contratos escalares~~, ~~app instalável (PWA)~~.
 Concluído na v3.0: ~~tipos e opções de ordem da Kalshi~~, ~~taxa por ordem~~, ~~limite por perda máxima~~, ~~combos~~, ~~rendimento~~.
 Concluído na v3.1: ~~liquidar só depois de encerrar~~, ~~revisão bloqueia negociação~~, ~~reserva da taxa de maker~~, ~~proteções do formador de mercado~~, ~~limite de combos~~.
+Concluído nas v3.2 a v3.7: ~~pausa geral~~, ~~ordens em lote~~, ~~grupos de ordens~~, ~~mercado anulado~~, ~~contestação e correção do resultado~~, ~~piso de liquidação e faixas sob demanda~~, ~~vários formadores cotando combos~~.
 
 **Dependem do dono** (precisam de conta, compra ou decisão dele):
 - [ ] **Repositório público:** hoje qualquer pessoa pode ver o código. Tornar privado é uma opção nas configurações do repositório no GitHub
@@ -456,7 +474,6 @@ Concluído na v3.1: ~~liquidar só depois de encerrar~~, ~~revisão bloqueia neg
 - [ ] Frações de contrato e décimos de centavo (a Kalshi tem em alguns mercados; mudaria a unidade de todo o sistema)
 - [ ] WebSocket com livro completo para robôs de alta frequência (hoje: SSE + API REST)
 - [ ] Velas (candles) no gráfico
-- [ ] Funcionalidades da Kalshi listadas na seção 2.10 (contestação de resultado, mercado anulado, grupos de ordens, ordens em lote, pausa geral)
 
 ---
 
@@ -469,6 +486,7 @@ Concluído na v3.1: ~~liquidar só depois de encerrar~~, ~~revisão bloqueia neg
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 | 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
+| 15/12/2026 | **3.7** | **Vários formadores cotando o mesmo combo, como na Kalshi:** pedido de cotação aberto a todos, lances de Sim e de Não para a quantidade toda, substituição da cotação, cada formador só vê a sua, quem pede escolhe a cotação e o lado. Página "Cotar combos". Carteira, ranking e rendimento mostram os dois lados do combo. Perna anulada devolve a cada lado o que pagou. Migração v8→v9 sem perda de dados. 52 testes. |
 | 15/12/2026 | **3.6** | **Piso de liquidação e faixas sob demanda, como na Kalshi:** em escalares, o admin sobe o piso; quem tem Sim recebe a diferença na hora; Sim passa a custar preço − piso e receber valor − piso; ordens fora do novo piso são canceladas e as outras devolvem garantia. Carteira, ranking, rendimento e robô consideram o piso. Admin adiciona resultado ou faixa a evento aberto. Migração v7→v8 sem perda de dados. 50 testes. |
 | 15/12/2026 | **3.5** | **Determinado, contestação e correção, como na Kalshi:** o resultado definido pelo admin fica `determinado` com prazo de contestação (padrão 1 hora); quem tem posição contesta; o admin corrige (prazo recomeça) ou rejeita; ao fim do prazo o agendador paga. Botões no painel (pagar agora, corrigir, rejeitar), lista de contestações e formulário de contestação na página do mercado. Migração v6→v7 sem perda de dados. 48 testes. |
 | 15/12/2026 | **3.4** | **Mercado anulado, como na Kalshi (regra 2.8):** o admin anula um mercado; todas as ordens são canceladas, cada pessoa recebe de volta o custo das posições abertas e as taxas pagas nele, e combos com essa perna são desfeitos (cada lado recebe o que colocou). Aparece como "Anulado" no site e na carteira. 46 testes. |

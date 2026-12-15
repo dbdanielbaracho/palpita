@@ -497,7 +497,7 @@ app.get('/api/portfolio', auth, wrap(async (req, res) => {
   const total = req.user.balance + reserved + invested;
   const u = (await pool.query('SELECT bonus_total, interest_total, interest_accrued FROM users WHERE id=$1', [req.user.id])).rows[0];
   const extras = u.bonus_total + u.interest_total;
-  const comboFees = (await pool.query('SELECT COALESCE(SUM(fee),0)::bigint AS f FROM combos WHERE user_id=$1', [req.user.id])).rows[0].f;
+  const comboFees = (await pool.query('SELECT COALESCE(SUM(fee),0)::bigint AS f FROM combos WHERE COALESCE(fee_payer, user_id)=$1', [req.user.id])).rows[0].f;
   res.json({ balance: req.user.balance, reserved, invested, total, bonus: u.bonus_total, interest_total: u.interest_total,
     interest_accrued: Math.floor(u.interest_accrued), interest_apy: INTEREST_APY, pnl: total - START_BALANCE - extras,
     fees: fees + comboFees, positions, trades, settlements, combos });
@@ -550,13 +550,22 @@ function comboFair(legs, chances) {
   }
   return p;
 }
+// Um combo tem dois lados: quem tem o Sim (user_id) e quem tem o Não (maker_id).
 async function combosWithValue(userId) {
-  const rows = (await pool.query('SELECT * FROM combos WHERE user_id=$1 ORDER BY id DESC LIMIT 100', [userId])).rows;
+  const rows = (await pool.query('SELECT * FROM combos WHERE user_id=$1 OR maker_id=$1 ORDER BY id DESC LIMIT 100', [userId])).rows;
+  const botId = await bot.botId(pool);
   const ids = [...new Set(rows.flatMap(c => c.legs.map(l => l.market_id)))];
   const ch = await chancesFor(ids);
   return rows.map(c => {
-    const fair = comboFair(c.legs, ch);
-    return { ...c, fair: Math.round(fair * 1000) / 10, value: c.status === 'open' ? Math.round(fair * 100 * c.qty) : 0,
+    const fair = comboFair(c.legs, ch), mine = c.user_id === userId ? 'YES' : 'NO';
+    const pf = mine === 'YES' ? fair : 1 - fair;
+    const paid = mine === 'YES' ? c.price : 100 - c.price;
+    const myFee = (c.fee_payer || c.user_id) === userId ? Number(c.fee) : 0;
+    const payout = mine === 'YES' ? Number(c.payout) : (c.status === 'lost' ? 100 * c.qty : c.status === 'voided' ? (100 - c.price) * c.qty + myFee : c.status === 'sold' ? (100 - c.price) * c.qty : 0);
+    const { user_id, maker_id, fee_payer, ...rest } = c;
+    return { ...rest, my_side: mine, price: paid, fee: myFee, payout, fair: Math.round(fair * 1000) / 10,
+      value: c.status === 'open' ? Math.round(pf * 100 * c.qty) : 0, sellable: mine === 'YES' && c.status === 'open' && c.maker_id === botId,
+      won: mine === 'YES' ? c.status === 'won' : c.status === 'lost',
       legs: c.legs.map(l => ({ ...l, status: ch.get(l.market_id)?.view.status, outcome: ch.get(l.market_id)?.view.outcome })) };
   });
 }
@@ -564,7 +573,11 @@ async function comboValuesByUser() {
   const rows = (await pool.query(`SELECT * FROM combos WHERE status='open'`)).rows;
   const ch = await chancesFor([...new Set(rows.flatMap(c => c.legs.map(l => l.market_id)))]);
   const map = new Map();
-  for (const c of rows) map.set(c.user_id, (map.get(c.user_id) || 0) + Math.round(comboFair(c.legs, ch) * 100 * c.qty));
+  for (const c of rows) {
+    const f = comboFair(c.legs, ch);
+    map.set(c.user_id, (map.get(c.user_id) || 0) + Math.round(f * 100 * c.qty));
+    map.set(c.maker_id, (map.get(c.maker_id) || 0) + Math.round((1 - f) * 100 * c.qty));
+  }
   return map;
 }
 
@@ -590,8 +603,9 @@ async function validateLegs(rawLegs) {
 function legsKey(legs) { return legs.map(l => `${l.market_id}:${l.side}`).sort().join('|'); }
 async function checkComboLimit(db, userId, legs, addCost) {
   const key = legsKey(legs);
-  const open = (await db.query(`SELECT legs, price, qty, fee FROM combos WHERE user_id=$1 AND status='open'`, [userId])).rows;
-  const used = open.filter(c => legsKey(c.legs) === key).reduce((s, c) => s + c.price * c.qty + c.fee, 0);
+  const open = (await db.query(`SELECT * FROM combos WHERE (user_id=$1 OR maker_id=$1) AND status='open'`, [userId])).rows;
+  const used = open.filter(c => legsKey(c.legs) === key).reduce((s, c) =>
+    s + (c.user_id === userId ? c.price : 100 - c.price) * c.qty + ((c.fee_payer || c.user_id) === userId ? Number(c.fee) : 0), 0);
   if (used + addCost > COMBO_MAX_LOSS)
     throw new HttpError(400, `Limite de perda máxima neste combo: ${(COMBO_MAX_LOSS / 100).toLocaleString('pt-BR')} Fichas por pessoa.`);
 }
@@ -612,6 +626,7 @@ app.post('/api/combos/quote', auth, wrap(async (req, res) => {
 app.post('/api/combos/:id/sell-quote', auth, wrap(async (req, res) => {
   const c = (await pool.query(`SELECT * FROM combos WHERE id=$1 AND user_id=$2 AND status='open'`, [int(req.params.id), req.user.id])).rows[0];
   if (!c) throw new HttpError(404, 'Combo aberto não encontrado.');
+  if (c.maker_id !== await bot.botId(pool)) throw new HttpError(400, 'Este combo foi fechado com outro participante. Ele fica até o resultado.');
   const ch = await chancesFor(c.legs.map(l => l.market_id));
   const fair = comboFair(c.legs, ch);
   const price = Math.min(99, Math.max(0, Math.floor(fair * 100 * (1 - COMBO_SPREAD) - 1)));
@@ -644,7 +659,7 @@ app.post('/api/combos/accept', auth, wrap(async (req, res) => {
       return { ok: true, comboId: c.id, cost: q.price * q.qty + q.fee };
     }
     const c = (await client.query(`SELECT * FROM combos WHERE id=$1 AND user_id=$2 AND status='open' FOR UPDATE`, [q.combo_id, req.user.id])).rows[0];
-    if (!c) throw new HttpError(400, 'Este combo não está mais aberto.');
+    if (!c || c.maker_id !== botId) throw new HttpError(400, 'Este combo não está mais aberto.');
     const receive = q.price * c.qty - q.fee;
     await engine.moveBalance(client, req.user.id, receive);
     await engine.moveBalance(client, c.maker_id, (100 - q.price) * c.qty);
@@ -654,6 +669,162 @@ app.post('/api/combos/accept', auth, wrap(async (req, res) => {
   res.json(r);
 }));
 app.get('/api/combos', auth, wrap(async (req, res) => res.json(await combosWithValue(req.user.id))));
+
+// ---------- pedido de cotação (RFQ) aberto a vários formadores, como na Kalshi ----------
+// Quem pede informa as pernas e a quantidade; qualquer participante pode cotar. Cada cotação traz
+// yes_bid (quanto o formador paga pelo Sim do combo) e no_bid (quanto paga pelo Não), sempre para a
+// quantidade toda; um dos dois pode ser 0, os dois não, e a soma não passa de 100¢. Uma nova cotação
+// do mesmo formador substitui a anterior, e cada formador só vê a própria cotação.
+// Quem pede aceita um lado de uma cotação: ficar com o Sim custa 100 − no_bid; ficar com o Não custa 100 − yes_bid.
+const RFQ_SECONDS = 300;          // decisão do Palpita: a Kalshi não publica a validade de um RFQ
+const RFQ_MAX_OPEN = 5;           // decisão do Palpita: pedidos abertos ao mesmo tempo por pessoa
+async function expireRfqs(db) {
+  const r = await db.query(`UPDATE rfqs SET status='expired', closed_at=NOW() WHERE status='open' AND expires_at<=NOW() RETURNING id`);
+  if (r.rowCount) await db.query(`UPDATE rfq_quotes SET status='expired' WHERE status='open' AND rfq_id = ANY($1)`, [r.rows.map(x => x.id)]);
+  return r.rowCount;
+}
+function botRfqQuote(fair) {
+  const ask = Math.min(99, Math.max(1, Math.ceil(fair * 100 * (1 + COMBO_SPREAD) + 1)));   // o que quem pede paga pelo Sim
+  const yesBid = Math.min(99, Math.max(0, Math.floor(fair * 100 * (1 - COMBO_SPREAD) - 1)));
+  return { yes_bid: Math.min(yesBid, ask - 1), no_bid: 100 - ask };
+}
+function quoteOut(q, botId, n) {
+  return { id: q.id, maker: q.maker_id === botId ? 'Formador automático' : `Formador ${n}`, yes_bid: q.yes_bid, no_bid: q.no_bid,
+    yes_price: q.no_bid ? 100 - q.no_bid : null, no_price: q.yes_bid ? 100 - q.yes_bid : null, created_at: q.created_at };
+}
+async function rfqView(r, viewerId, ch) {
+  const botId = await bot.botId(pool);
+  const qs = (await pool.query(`SELECT * FROM rfq_quotes WHERE rfq_id=$1 AND status IN ('open','executed') ORDER BY id`, [r.id])).rows;
+  const mine = r.user_id === viewerId;
+  const out = { id: r.id, legs: r.legs, qty: r.qty, status: r.status, expires_at: r.expires_at, combo_id: r.combo_id, created_at: r.created_at,
+    mine, fair: Math.round(comboFair(r.legs, ch) * 1000) / 10 };
+  if (mine) {
+    const list = qs.map((q, i) => quoteOut(q, botId, i + 1));
+    out.quotes = list.sort((a, b) => (b.no_bid - a.no_bid) || (b.yes_bid - a.yes_bid));
+  } else {
+    const q = qs.find(x => x.maker_id === viewerId);
+    out.my_quote = q ? { id: q.id, yes_bid: q.yes_bid, no_bid: q.no_bid, status: q.status } : null;
+  }
+  return out;
+}
+app.post('/api/rfqs', auth, wrap(async (req, res) => {
+  const qty = int(req.body.qty);
+  if (!qty || qty < 1 || qty > 100000) throw new HttpError(400, 'Quantidade inválida.');
+  const { legs, ch } = await validateLegs(req.body.legs);
+  await expireRfqs(pool);
+  const r = await tx(async client => {
+    await engine.lock(client);
+    await engine.checkExchange(client);
+    const open = (await client.query(`SELECT legs_key FROM rfqs WHERE user_id=$1 AND status='open'`, [req.user.id])).rows;
+    if (open.some(o => o.legs_key === legsKey(legs))) throw new HttpError(409, 'Você já tem um pedido de cotação aberto para este combo.');
+    if (open.length >= RFQ_MAX_OPEN) throw new HttpError(400, `No máximo ${RFQ_MAX_OPEN} pedidos de cotação abertos ao mesmo tempo.`);
+    const row = (await client.query(`INSERT INTO rfqs (user_id, legs, legs_key, qty, expires_at) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+      [req.user.id, JSON.stringify(legs), legsKey(legs), qty, new Date(Date.now() + RFQ_SECONDS * 1000)])).rows[0];
+    const b = botRfqQuote(comboFair(legs, ch));
+    await client.query(`INSERT INTO rfq_quotes (rfq_id, maker_id, yes_bid, no_bid) VALUES ($1,$2,$3,$4)`, [row.id, await bot.botId(pool), b.yes_bid, b.no_bid]);
+    return row;
+  });
+  broadcast({ type: 'rfq', id: r.id });
+  res.status(201).json(await rfqView(r, req.user.id, ch));
+}));
+// Pedidos do próprio usuário (com as cotações recebidas) ou, com ?role=maker, pedidos de outros para cotar.
+app.get('/api/rfqs', auth, wrap(async (req, res) => {
+  await expireRfqs(pool);
+  const maker = req.query.role === 'maker';
+  const rows = maker
+    ? (await pool.query(`SELECT * FROM rfqs WHERE status='open' AND user_id<>$1 ORDER BY id DESC LIMIT 50`, [req.user.id])).rows
+    : (await pool.query(`SELECT * FROM rfqs WHERE user_id=$1 ORDER BY id DESC LIMIT 20`, [req.user.id])).rows;
+  const ch = await chancesFor([...new Set(rows.flatMap(r => r.legs.map(l => l.market_id)))]);
+  res.json(await Promise.all(rows.map(r => rfqView(r, req.user.id, ch))));
+}));
+async function getRfq(id) {
+  const r = (await pool.query('SELECT * FROM rfqs WHERE id=$1', [id])).rows[0];
+  if (!r) throw new HttpError(404, 'Pedido de cotação não encontrado.');
+  return r;
+}
+app.get('/api/rfqs/:id', auth, wrap(async (req, res) => {
+  await expireRfqs(pool);
+  const r = await getRfq(int(req.params.id));
+  res.json(await rfqView(r, req.user.id, await chancesFor(r.legs.map(l => l.market_id))));
+}));
+app.delete('/api/rfqs/:id', auth, wrap(async (req, res) => {
+  const r = await tx(async client => {
+    const x = (await client.query(`UPDATE rfqs SET status='cancelled', closed_at=NOW() WHERE id=$1 AND user_id=$2 AND status='open' RETURNING id`,
+      [int(req.params.id), req.user.id])).rows[0];
+    if (!x) throw new HttpError(404, 'Pedido de cotação aberto não encontrado.');
+    await client.query(`UPDATE rfq_quotes SET status='expired' WHERE rfq_id=$1 AND status='open'`, [x.id]);
+    return { ok: true };
+  });
+  res.json(r);
+}));
+app.post('/api/rfqs/:id/quotes', auth, wrap(async (req, res) => {
+  const yes = req.body.yes_bid === undefined ? 0 : int(req.body.yes_bid), no = req.body.no_bid === undefined ? 0 : int(req.body.no_bid);
+  if (![yes, no].every(v => Number.isInteger(v) && v >= 0 && v <= 99)) throw new HttpError(400, 'Preços de 0 a 99¢ (0 = não cota aquele lado).');
+  if (!yes && !no) throw new HttpError(400, 'Cote pelo menos um lado.');
+  if (yes + no > 100) throw new HttpError(400, 'A soma do Sim e do Não não pode passar de 100¢.');
+  await expireRfqs(pool);
+  const out = await tx(async client => {
+    await engine.lock(client);
+    await engine.checkExchange(client);
+    const r = (await client.query('SELECT * FROM rfqs WHERE id=$1 FOR UPDATE', [int(req.params.id)])).rows[0];
+    if (!r || r.status !== 'open') throw new HttpError(400, 'Este pedido de cotação não está mais aberto.');
+    if (r.user_id === req.user.id) throw new HttpError(400, 'Você não pode cotar o próprio pedido.');
+    const need = Math.max(yes, no) * r.qty;
+    const balance = (await client.query('SELECT balance FROM users WHERE id=$1', [req.user.id])).rows[0].balance;
+    if (balance < need) throw new HttpError(400, 'Saldo insuficiente para cobrir esta cotação.');
+    await client.query(`UPDATE rfq_quotes SET status='replaced' WHERE rfq_id=$1 AND maker_id=$2 AND status='open'`, [r.id, req.user.id]);
+    return (await client.query(`INSERT INTO rfq_quotes (rfq_id, maker_id, yes_bid, no_bid) VALUES ($1,$2,$3,$4) RETURNING *`,
+      [r.id, req.user.id, yes, no])).rows[0];
+  });
+  broadcast({ type: 'rfq', id: out.rfq_id });
+  res.status(201).json({ id: out.id, rfq_id: out.rfq_id, yes_bid: out.yes_bid, no_bid: out.no_bid, status: out.status });
+}));
+app.delete('/api/rfqs/:id/quotes', auth, wrap(async (req, res) => {
+  const r = await pool.query(`UPDATE rfq_quotes SET status='withdrawn' WHERE rfq_id=$1 AND maker_id=$2 AND status='open' RETURNING id`,
+    [int(req.params.id), req.user.id]);
+  if (!r.rowCount) throw new HttpError(404, 'Você não tem cotação aberta neste pedido.');
+  broadcast({ type: 'rfq', id: int(req.params.id) });
+  res.json({ ok: true });
+}));
+// Aceite: quem pede escolhe uma cotação e o lado com que fica. As cotações são firmes (veja o documento mestre).
+app.post('/api/rfqs/:id/accept', auth, wrap(async (req, res) => {
+  const side = String(req.body.side || 'YES').toUpperCase() === 'NO' ? 'NO' : 'YES';
+  await expireRfqs(pool);
+  const out = await tx(async client => {
+    await engine.lock(client);
+    await engine.checkExchange(client);
+    const r = (await client.query('SELECT * FROM rfqs WHERE id=$1 AND user_id=$2 FOR UPDATE', [int(req.params.id), req.user.id])).rows[0];
+    if (!r) throw new HttpError(404, 'Pedido de cotação não encontrado.');
+    if (r.status !== 'open') throw new HttpError(400, 'Este pedido de cotação não está mais aberto.');
+    const q = (await client.query(`SELECT * FROM rfq_quotes WHERE id=$1 AND rfq_id=$2 AND status='open' FOR UPDATE`, [int(req.body.quoteId), r.id])).rows[0];
+    if (!q) throw new HttpError(400, 'Esta cotação não está mais disponível.');
+    const bid = side === 'YES' ? q.no_bid : q.yes_bid;           // o formador compra o lado oposto
+    if (!bid) throw new HttpError(400, 'O formador não cotou este lado.');
+    const price = 100 - bid;                                      // preço de quem pede, pelo lado escolhido
+    const ms = (await client.query('SELECT id, status, paused, under_review, close_at FROM markets WHERE id = ANY($1)', [r.legs.map(l => l.market_id)])).rows;
+    if (ms.length !== r.legs.length || ms.some(m => m.status !== 'open' || m.paused || m.under_review || new Date(m.close_at) <= new Date()))
+      throw new HttpError(400, 'Uma das pernas não está mais aberta. Monte o combo de novo.');
+    const feeC = engine.fee(0.07, r.qty, price);
+    await checkComboLimit(client, req.user.id, r.legs, price * r.qty + feeC);
+    if (q.maker_id !== await bot.botId(pool)) {
+      try { await checkComboLimit(client, q.maker_id, r.legs, bid * r.qty); }
+      catch { throw new HttpError(400, 'O formador desta cotação atingiu o limite de perda neste combo. Escolha outra cotação.'); }
+    }
+    if (!(await engine.moveBalance(client, req.user.id, -(price * r.qty + feeC)))) throw new HttpError(400, 'Saldo insuficiente para este combo.');
+    if (!(await engine.moveBalance(client, q.maker_id, -(bid * r.qty)))) throw new HttpError(400, 'O formador desta cotação não tem saldo agora. Escolha outra cotação.');
+    // combos.price é sempre o preço do Sim do combo; user_id tem o Sim e maker_id tem o Não.
+    const yesId = side === 'YES' ? req.user.id : q.maker_id, noId = side === 'YES' ? q.maker_id : req.user.id;
+    const yesPrice = side === 'YES' ? price : bid;
+    const c = (await client.query(`INSERT INTO combos (user_id, maker_id, legs, qty, price, fee, rfq_id, fee_payer) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+      [yesId, noId, JSON.stringify(r.legs), r.qty, yesPrice, feeC, r.id, req.user.id])).rows[0];
+    await client.query(`UPDATE rfq_quotes SET status=CASE WHEN id=$2 THEN 'executed' ELSE 'expired' END WHERE rfq_id=$1 AND status='open'`, [r.id, q.id]);
+    await client.query(`UPDATE rfqs SET status='executed', combo_id=$2, closed_at=NOW() WHERE id=$1`, [r.id, c.id]);
+    await engine.notify(client, q.maker_id, `Sua cotação no pedido #${r.id} foi aceita: você ficou com o ${side === 'YES' ? 'Não' : 'Sim'} de ${r.qty} contratos do combo #${c.id} a ${bid}¢.`, '#/carteira');
+    return { ok: true, comboId: c.id, side, price, fee: feeC, cost: price * r.qty + feeC };
+  });
+  broadcast({ type: 'rfq', id: int(req.params.id) });
+  res.json(out);
+}));
 
 // ---------- rendimento (APY), igual à Kalshi: sobre saldo + posições, diário, pago no fim do mês ----------
 async function portfolioValueAll() {
@@ -909,6 +1080,8 @@ async function scheduler() {
     for (const mid of new Set(exp.map(o => o.market_id))) broadcast({ type: 'market', id: mid });
     // 0b) Rendimento diário (APY)
     await interestCatchUp();
+    // 0b2) Pedidos de cotação (RFQ) vencidos
+    await expireRfqs(pool);
     // 0c) Fim do prazo de contestação: liquida e paga (como na Kalshi)
     const toPay = (await pool.query(`SELECT id FROM markets WHERE status IN ('determined','amended') AND settle_after <= NOW() ORDER BY id`)).rows;
     for (const m of toPay) {
@@ -947,7 +1120,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v3.6 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v3.7 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

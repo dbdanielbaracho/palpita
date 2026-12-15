@@ -533,11 +533,12 @@ async function pagePortfolio() {
           <td><b class="${x.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(x.side)}</b></td><td class="num">${nf(x.qty, 0)}</td><td class="num">${nf(x.avg, 1)}¢</td>
           <td class="num">${x.price}¢</td><td class="num">${F(x.value)}</td><td class="num ${cls(x.pnl)}">${SF(x.pnl)}</td><td class="num">${F(x.payout)}</td></tr>`).join('')}
         </tbody></table></div>` : '<div class="empty">Nenhuma posição aberta. <a href="#/" class="link">Veja os mercados</a>.</div>'}</div>
-      <div class="card section"><h2>Combos</h2>${p.combos.length ? `<div class="table-wrap"><table><thead><tr><th>Combo</th><th>Pernas</th><th class="num">Contratos</th><th class="num">Pago</th><th class="num">Valor agora</th><th>Situação</th><th></th></tr></thead><tbody>
+      <div class="card section"><h2>Combos</h2>${p.combos.length ? `<div class="table-wrap"><table><thead><tr><th>Combo</th><th>Pernas</th><th>Seu lado</th><th class="num">Contratos</th><th class="num">Pago</th><th class="num">Valor agora</th><th>Situação</th><th></th></tr></thead><tbody>
         ${p.combos.map(c => `<tr><td>#${c.id}</td><td>${c.legs.map(l => `<div class="small"><b class="${l.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(l.side)}</b> ${esc(l.title)}${l.status === 'settled' ? (l.outcome === l.side ? ' ✔' : ' ✘') : ''}</div>`).join('')}</td>
+          <td><b class="${c.my_side === 'YES' ? 'pos' : 'neg'}">${c.my_side === 'YES' ? 'Sim (todas acertam)' : 'Não (alguma erra)'}</b></td>
           <td class="num">${nf(c.qty, 0)}</td><td class="num">${c.price}¢</td><td class="num">${c.status === 'open' ? `${F(c.value)} (${nf(c.fair, 1)}%)` : '—'}</td>
-          <td>${{ open: 'Aberto', won: '<b class="pos">Acertou</b>', lost: '<span class="neg">Errou</span>', sold: 'Vendido', voided: 'Desfeito (perna anulada)' }[c.status]}${c.status !== 'open' && c.payout ? ' · ' + F(c.payout) : ''}</td>
-          <td class="num">${c.status === 'open' ? `<button class="btn btn-ghost btn-sm" data-sellcombo="${c.id}">Vender</button>` : ''}</td></tr>`).join('')}
+          <td>${(c.status === 'won' || c.status === 'lost' ? (c.won ? '<b class="pos">Ganhou</b>' : '<span class="neg">Perdeu</span>') : { open: 'Aberto', sold: 'Vendido', voided: 'Desfeito (perna anulada)' }[c.status])}${c.status !== 'open' && c.payout ? ' · ' + F(c.payout) : ''}</td>
+          <td class="num">${c.sellable ? `<button class="btn btn-ghost btn-sm" data-sellcombo="${c.id}">Vender</button>` : ''}</td></tr>`).join('')}
         </tbody></table></div>` : '<div class="muted">Nenhum combo. Em qualquer mercado, use "Adicionar ao combo".</div>'}</div>
       <div class="card section"><h2>Ordens abertas</h2>${orders.length ? `<div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Ordem</th><th class="num">Preço</th><th class="num">Restante</th><th></th></tr></thead><tbody>
         ${orders.map(o => `<tr><td><a href="#/mercado/${o.market_id}" class="link">${esc(o.event_title)}${o.title !== o.event_title ? ' — ' + esc(o.title) : ''}</a></td>
@@ -623,43 +624,81 @@ function pageAuth() {
   render();
 }
 
+async function pageQuoteRfqs() {
+  current = { kind: 'cotar' };
+  if (!me) { location.hash = '#/entrar'; return; }
+  const load = async () => {
+    const list = await api('/rfqs?role=maker');
+    app.innerHTML = `<div class="card section"><h1>Cotar combos</h1>
+      <p class="sub">Pedidos de cotação abertos por outras pessoas. Como na Kalshi, sua cotação vale para a quantidade toda e só quem pediu a vê. Informe quanto você paga por contrato pelo Sim e/ou pelo Não do combo (0 = não cota aquele lado; a soma vai até 100¢). Se aceitarem, você fica com o lado oposto ao de quem pediu e o valor sai do seu saldo na hora.</p>
+      ${list.length ? list.map(r => `<div class="card" style="margin:10px 0"><div><b>Pedido #${r.id}</b> · ${nf(r.qty, 0)} contratos · chance de todas acertarem ${nf(r.fair, 1)}%</div>
+        ${r.legs.map(l => `<div class="small"><b class="${l.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(l.side)}</b> ${esc(l.title)}</div>`).join('')}
+        <div class="row" style="gap:8px;align-items:end;margin-top:8px">
+          <div><label>Você paga pelo Sim (¢)</label><input type="number" min="0" max="99" id="y${r.id}" value="${r.my_quote?.yes_bid ?? 0}"></div>
+          <div><label>Você paga pelo Não (¢)</label><input type="number" min="0" max="99" id="n${r.id}" value="${r.my_quote?.no_bid ?? 0}"></div>
+          <button class="btn btn-primary btn-sm" data-q="${r.id}">${r.my_quote ? 'Substituir cotação' : 'Enviar cotação'}</button>
+          ${r.my_quote ? `<button class="btn btn-ghost btn-sm" data-w="${r.id}">Retirar</button>` : ''}</div></div>`).join('') : '<div class="empty">Nenhum pedido aberto agora.</div>'}</div>`;
+    $$('[data-q]').forEach(b => b.onclick = async () => {
+      const id = b.dataset.q;
+      try { await api(`/rfqs/${id}/quotes`, { method: 'POST', body: { yes_bid: +$('#y' + id).value || 0, no_bid: +$('#n' + id).value || 0 } }); toast('Cotação enviada.'); load(); }
+      catch (e) { toast(e.message); }
+    });
+    $$('[data-w]').forEach(b => b.onclick = async () => { try { await api(`/rfqs/${b.dataset.w}/quotes`, { method: 'DELETE' }); toast('Cotação retirada.'); load(); } catch (e) { toast(e.message); } });
+  };
+  await load();
+}
+
 function pageCombo() {
   current = { kind: 'combo' };
-  let quote = null, timer = null, qty = 10;
+  let rfq = null, timer = null, qty = 10;
+  const legsBody = () => comboSlip.map(l => ({ marketId: l.market_id, side: l.side }));
+  const paintRfq = () => {
+    const box = $('#cquote'); if (!box || !rfq) return;
+    const left = Math.max(0, Math.ceil((new Date(rfq.expires_at).getTime() - Date.now()) / 1000));
+    if (rfq.status !== 'open' || !left) { box.innerHTML = '<div class="muted">O pedido de cotação terminou. Peça de novo.</div>'; $('#askq').hidden = false; clearInterval(timer); return; }
+    const fee = p => Math.ceil(0.07 * rfq.qty * p * (100 - p) / 100);
+    box.innerHTML = `<div><span>Chance de todas acertarem (mercado)</span><b>${nf(rfq.fair, 1)}%</b></div>
+      <div><span>Pedido aberto a todos os formadores</span><b>${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}</b></div>
+      <div class="table-wrap"><table><thead><tr><th>Formador</th><th>Ficar com o Sim</th><th>Ficar com o Não</th></tr></thead><tbody>
+      ${rfq.quotes.map(q => `<tr><td>${esc(q.maker)}</td>
+        <td>${q.yes_price ? `<button class="btn btn-primary btn-sm" data-acc="${q.id}" data-side="YES">${q.yes_price}¢ · ${F(q.yes_price * rfq.qty + fee(q.yes_price))}</button>` : '—'}</td>
+        <td>${q.no_price ? `<button class="btn btn-ghost btn-sm" data-acc="${q.id}" data-side="NO">${q.no_price}¢ · ${F(q.no_price * rfq.qty + fee(q.no_price))}</button>` : '—'}</td></tr>`).join('')}
+      </tbody></table></div>
+      <div class="small muted">O Sim recebe ${F(100 * rfq.qty)} Fichas se todas as pernas acertarem; o Não recebe o mesmo se alguma errar. Os valores dos botões já incluem a taxa.</div>
+      <button class="btn btn-ghost btn-sm" id="rfqCancel">Cancelar pedido</button>`;
+    $$('[data-acc]').forEach(b => b.onclick = async () => {
+      try {
+        const r = await api(`/rfqs/${rfq.id}/accept`, { method: 'POST', body: { quoteId: +b.dataset.acc, side: b.dataset.side } });
+        toast(`Combo fechado: você ficou com o ${r.side === 'YES' ? 'Sim' : 'Não'} a ${r.price}¢. Acompanhe na Carteira.`);
+        clearInterval(timer); comboSlip = []; saveSlip(); await refreshMe(); location.hash = '#/carteira';
+      } catch (e) { toast(e.message); }
+    });
+    $('#rfqCancel').onclick = async () => { try { await api(`/rfqs/${rfq.id}`, { method: 'DELETE' }); } catch {} rfq = null; render(); };
+  };
   const render = () => {
     clearInterval(timer);
     app.innerHTML = `<div class="card section"><h1>🧩 Combo</h1>
-      <p class="sub">Junte de 2 a 10 previsões de eventos diferentes num contrato só. Ele paga <b>100¢ por contrato se TODAS as pernas acertarem</b> e 0 se qualquer uma errar. O preço é cotado pelo formador de mercado e vale por 15 segundos, como na Kalshi.</p>
+      <p class="sub">Junte de 2 a 10 previsões de eventos diferentes num contrato só. O Sim paga <b>100¢ por contrato se TODAS as pernas acertarem</b>; o Não paga se qualquer uma errar. Como na Kalshi, você pede cotação, qualquer formador pode responder, e você escolhe a melhor e o lado.</p>
       ${comboSlip.length ? `<div class="legs">${comboSlip.map((l, i) => `<div class="leg"><b class="${l.side === 'YES' ? 'pos' : 'neg'}">${sideLbl(l.side)}</b> <a href="#/mercado/${l.market_id}" class="link">${esc(l.title)}</a>
         <button class="btn btn-ghost btn-sm" data-rm="${i}">Remover</button></div>`).join('')}</div>` : '<div class="empty">Nenhuma perna ainda. Abra um mercado e toque em "Adicionar ao combo".</div>'}
       ${comboSlip.length ? `<label for="cq">Contratos</label><input id="cq" type="number" min="1" value="${qty}">
         <div id="cquote" class="summary"></div>
-        <button class="btn btn-primary btn-block" id="askq" ${comboSlip.length < 2 ? 'disabled' : ''}>${comboSlip.length < 2 ? 'Adicione pelo menos 2 pernas' : 'Pedir cotação'}</button>
+        <button class="btn btn-primary btn-block" id="askq" ${comboSlip.length < 2 ? 'disabled' : ''}>${comboSlip.length < 2 ? 'Adicione pelo menos 2 pernas' : 'Pedir cotações'}</button>
         <button class="btn btn-ghost btn-block" id="clr">Limpar combo</button>` : ''}
-      ${me ? '' : '<p class="sub"><a href="#/entrar" class="link">Entre</a> para negociar combos.</p>'}</div>`;
-    $$('[data-rm]').forEach(b => b.onclick = () => { comboSlip.splice(+b.dataset.rm, 1); saveSlip(); quote = null; render(); });
+      ${me ? '<p class="sub"><a href="#/cotar" class="link">Cotar combos de outras pessoas</a></p>' : '<p class="sub"><a href="#/entrar" class="link">Entre</a> para negociar combos.</p>'}</div>`;
+    $$('[data-rm]').forEach(b => b.onclick = () => { comboSlip.splice(+b.dataset.rm, 1); saveSlip(); rfq = null; render(); });
     if ($('#clr')) $('#clr').onclick = () => { comboSlip = []; saveSlip(); render(); };
-    if ($('#cq')) $('#cq').oninput = () => { qty = +$('#cq').value; quote = null; $('#cquote').innerHTML = ''; $('#askq').textContent = 'Pedir cotação'; };
+    if ($('#cq')) $('#cq').oninput = () => { qty = +$('#cq').value; };
     if ($('#askq')) $('#askq').onclick = async () => {
       if (!me) { location.hash = '#/entrar'; return; }
-      if (quote) {
-        try { await api('/combos/accept', { method: 'POST', body: { quoteId: quote.quoteId } }); toast('Combo comprado! Acompanhe na Carteira.');
-          comboSlip = []; saveSlip(); await refreshMe(); location.hash = '#/carteira'; }
-        catch (e) { toast(e.message); quote = null; render(); }
-        return;
-      }
       try {
-        quote = await api('/combos/quote', { method: 'POST', body: { qty, legs: comboSlip.map(l => ({ marketId: l.market_id, side: l.side })) } });
-        const end = new Date(quote.expires_at).getTime();
-        const paint = () => {
-          const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
-          $('#cquote').innerHTML = `<div><span>Chance de todas acertarem (mercado)</span><b>${nf(quote.fair, 1)}%</b></div>
-            <div><span>Preço cotado</span><b>${quote.price}¢ por contrato</b></div><div><span>Taxa</span><b>${F(quote.fee)} Fichas</b></div>
-            <div><span>Custo total</span><b>${F(quote.cost)} Fichas</b></div><div><span>Recebe se acertar tudo</span><b class="pos">${F(quote.payout)} Fichas</b></div>`;
-          $('#askq').textContent = left ? `Aceitar cotação (${left}s)` : 'Pedir nova cotação';
-          if (!left) { quote = null; clearInterval(timer); }
-        };
-        paint(); timer = setInterval(() => { if (!$('#cquote')) return clearInterval(timer); paint(); }, 500);
+        rfq = await api('/rfqs', { method: 'POST', body: { qty, legs: legsBody() } });
+        $('#askq').hidden = true; paintRfq();
+        timer = setInterval(async () => {
+          if (!$('#cquote')) return clearInterval(timer);
+          try { rfq = await api(`/rfqs/${rfq.id}`); } catch {}
+          paintRfq();
+        }, 2000);
       } catch (e) { toast(e.message); }
     };
   };
@@ -902,7 +941,7 @@ function pageHelp() {
       <li><b>Alterar ordem</b>: diminuir a quantidade no mesmo preço mantém o lugar na fila; mudar o preço ou aumentar cria uma ordem nova.</li>
       <li><b>Cancelar se pausar</b>: se o mercado for pausado, só as ordens marcadas assim são canceladas; as outras esperam a volta.</li></ul>
     <h2>Combos</h2>
-    <p>Junte de 2 a 10 previsões de eventos diferentes. O combo paga 100¢ por contrato se todas as pernas acertarem e 0 se qualquer uma errar. O formador de mercado cota o preço (vale 15 segundos) e também cota a recompra, se você quiser vender antes.</p>
+    <p>Junte de 2 a 10 previsões de eventos diferentes. O combo paga 100¢ por contrato se todas as pernas acertarem e 0 se qualquer uma errar. Você pede cotação e, como na Kalshi, qualquer participante pode cotar, além do formador automático. Você escolhe a melhor cotação e o lado: Sim (todas acertam) ou Não (alguma erra). Combos fechados com o formador automático podem ser vendidos de volta a ele; os fechados com outra pessoa ficam até o resultado.</p>
     <h2>Rendimento (APY)</h2>
     <p>Como na Kalshi, seu saldo, suas garantias e suas posições rendem <b>3,5% ao ano</b>. O rendimento é calculado todo dia pelo valor da carteira e pago no último dia do mês, para quem teve saldo médio de pelo menos 250 Fichas. Rendimento não conta como lucro no ranking.</p>
     <h2>Garantia (colateral)</h2>
@@ -937,6 +976,12 @@ POST   /api/orders/{id}/amend            {"price","qty"}  alterar / diminuir
 POST   /api/combos/quote                 {"qty","legs":[{"marketId","side"}]}  cotação (15 s)
 POST   /api/combos/accept                {"quoteId"}
 POST   /api/combos/{id}/sell-quote       cotação de recompra
+POST   /api/rfqs                         {"qty","legs"}  pedido de cotação aberto a todos (5 min)
+GET    /api/rfqs[?role=maker]            seus pedidos com cotações / pedidos de outros para cotar
+POST   /api/rfqs/{id}/quotes             {"yes_bid","no_bid"}  cotar (substitui a anterior)
+DELETE /api/rfqs/{id}/quotes             retirar sua cotação
+POST   /api/rfqs/{id}/accept             {"quoteId","side":"YES|NO"}  aceitar
+DELETE /api/rfqs/{id}                    cancelar seu pedido
 GET    /api/orders?status=open           suas ordens
 DELETE /api/orders/{id}                  cancelar
 GET    /api/portfolio                    saldo, posições, negócios
@@ -966,6 +1011,7 @@ async function route() {
     else if (path === '/entrar') pageAuth();
     else if (path === '/esqueci') pageForgot();
     else if (path === '/combo') pageCombo();
+    else if (path === '/cotar') await pageQuoteRfqs();
     else if (path === '/redefinir') pageReset(params);
     else if (path === '/admin') await pageAdmin();
     else app.innerHTML = '<div class="empty">Página não encontrada.</div>';

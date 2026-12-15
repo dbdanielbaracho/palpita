@@ -10,7 +10,7 @@ if (!connectionString) { console.error('DATABASE_URL não definida.'); process.e
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -305,6 +305,36 @@ const SCHEMA_V8 = `
 ALTER TABLE markets ADD COLUMN IF NOT EXISTS settlement_floor INT NOT NULL DEFAULT 0;  -- piso de liquidação (escalar, como na Kalshi)
 `;
 
+// v9: pedidos de cotação (RFQ) abertos a vários formadores, como na Kalshi.
+const SCHEMA_V9 = `
+CREATE TABLE IF NOT EXISTS rfqs (
+  id SERIAL PRIMARY KEY,
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  legs JSONB NOT NULL,
+  legs_key TEXT NOT NULL,
+  qty INT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',            -- open | executed | cancelled | expired
+  combo_id INT,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  closed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS rfqs_status_idx ON rfqs (status, expires_at);
+CREATE TABLE IF NOT EXISTS rfq_quotes (
+  id SERIAL PRIMARY KEY,
+  rfq_id INT NOT NULL REFERENCES rfqs(id) ON DELETE CASCADE,
+  maker_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  yes_bid INT NOT NULL DEFAULT 0,                 -- quanto o formador paga pelo Sim do combo (0 = não cota)
+  no_bid INT NOT NULL DEFAULT 0,                  -- quanto o formador paga pelo Não do combo (0 = não cota)
+  status TEXT NOT NULL DEFAULT 'open',            -- open | replaced | withdrawn | executed | expired
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS rfq_quotes_open_uq ON rfq_quotes (rfq_id, maker_id) WHERE status='open';
+ALTER TABLE combos ADD COLUMN IF NOT EXISTS rfq_id INT;
+ALTER TABLE combos ADD COLUMN IF NOT EXISTS fee_payer INT;   -- quem pagou a taxa (NULL = quem tem o Sim)
+CREATE INDEX IF NOT EXISTS idx_combos_maker ON combos(maker_id, status);
+`;
+
 async function createEvent(e) {
   const ev = await pool.query(
     'INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
@@ -348,6 +378,7 @@ async function init() {
   await pool.query(SCHEMA_V6);
   await pool.query(SCHEMA_V7);
   await pool.query(SCHEMA_V8);
+  await pool.query(SCHEMA_V9);
   if (current >= 2 && current < 3) {
     console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
     await createEvent(SCALAR_EXAMPLE);
