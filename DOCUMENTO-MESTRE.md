@@ -15,7 +15,7 @@
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (privado) |
 | **Hospedagem** | Railway (projeto `palpita`), com deploy automático a cada push na branch `main` |
-| **Site no ar** | _ver seção 6_ |
+| **Site no ar** | https://palpita-production.up.railway.app |
 | **Início** | 15/12/2026 |
 
 ### Aviso legal / regulatório
@@ -136,7 +136,10 @@ palpita/
 - **Projeto Railway:** `palpita`
 - **Serviços:** `palpita` (o app, conectado ao GitHub, branch `main`) e `Postgres` (o banco)
 - **Deploy automático:** todo `git push` na `main` publica uma nova versão
-- **Endereço público:** _preenchido após o primeiro deploy_
+- **Endereço público:** https://palpita-production.up.railway.app
+- **Região:** sfo (EUA, oeste)
+- **Primeiro deploy:** 15/12/2026, commit `e02ad32`, status SUCCESS. Banco criado com os 10 mercados de exemplo.
+- **Admin configurado:** o e-mail do dono (ver variável `ADMIN_EMAIL` no Railway)
 
 ### Como virar administrador
 1. Abra o site e clique em **Entrar**, depois em **Criar conta**
@@ -175,7 +178,29 @@ Testado localmente com PostgreSQL 16:
 
 ---
 
-## 8. Próximos passos sugeridos
+## 8. Comparação com as regras de negócio da Kalshi (para a Fase 2)
+
+O pedido do dono é que **todas as regras e toda a lógica de negócio** fiquem iguais às da Kalshi, não só o site. Situação atual:
+
+| Regra da Kalshi | Kalshi | Palpita v1.0 | Fase 2 |
+|---|---|---|---|
+| Contrato binário que paga 1 (100¢) se acertar | Sim | ✅ Igual | — |
+| Preço de 1¢ a 99¢ = probabilidade | Sim | ✅ Igual | — |
+| Sim + Não somam 100¢ | Sim | ✅ Igual | — |
+| Vender antes do fim | Sim | ✅ Igual | — |
+| **Livro de ofertas entre usuários** (CLOB) | Sim: quem compra negocia com quem vende | ❌ Usa formador automático (LMSR) | Motor de casamento de ordens |
+| **Ordens limitadas** (escolher o preço e esperar) | Sim | ❌ Só ordem a mercado | Ordens limitadas, cancelamento, ordens em espera |
+| **Taxa de negociação** | Taker: 7% × contratos × P × (1−P), arredondada para cima. Maker: 1,75%, cobrada só quando a ordem executa | ❌ Sem taxa | Mesma fórmula, cobrada em Fichas |
+| **Eventos com vários resultados** (ex.: "Quem será campeão?") | Sim: um evento agrupa vários mercados | ❌ Só Sim/Não isolado | Eventos e mercados agrupados |
+| **Contratos escalares/faixas** (ex.: "Dólar entre R$5,40 e R$5,60") | Sim | ❌ | Mercados por faixa |
+| **Limite de posição por usuário** | Sim, definido em cada contrato | ❌ | Limite configurável por mercado |
+| **Colateral total** (o custo máximo é travado na compra) | Sim | ✅ Na prática (paga à vista) | — |
+| **Fonte oficial de resolução** e revisão do resultado | Sim | Parcial (texto de regras) | Campo de fonte e status "em revisão" |
+| **Encerramento automático** no horário | Sim | Parcial | Tarefa agendada |
+| **Proibição de manipulação**, cancelamento de negócios errados | Sim | ❌ | Ferramentas no admin |
+| Dinheiro real, depósitos/saques, verificação de identidade (KYC), câmara de compensação regulada pela CFTC | Sim | 🚫 **Não será copiado**: exige autorização legal | Continua com Fichas virtuais |
+
+## 9. Próximos passos sugeridos
 
 - [ ] Comentários em cada mercado
 - [ ] Notificação quando um mercado for resolvido
@@ -188,7 +213,7 @@ Testado localmente com PostgreSQL 16:
 
 ---
 
-## 9. Histórico de mudanças
+## 10. Histórico de mudanças
 
 | Data | Versão | O que mudou |
 |---|---|---|
@@ -196,7 +221,7 @@ Testado localmente com PostgreSQL 16:
 
 ---
 
-## 10. Origem do projeto (contexto)
+## 11. Origem do projeto (contexto)
 
 - A ideia surgiu ao ver notícias de agentes de IA "clonando" softwares (ex.: o Excel). Esses clones **recriam o funcionamento** de um programa, sem copiar o código original.
 - Decisões tomadas:
