@@ -2,7 +2,7 @@
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const app = $('#app');
-let me = null, categories = [], chart = null, current = null, cfg = { start_balance: 100000, daily_bonus: 5000, interest_apy: 0.035, interest_min_avg: 25000, default_max_loss: 2500000, settlement_timer_seconds: 3600 }; // current = { kind, id, refresh }
+let me = null, categories = [], chart = null, current = null, cfg = { start_balance: 100000, daily_bonus: 5000, interest_enabled: false, interest_apy: 0.035, interest_min_avg: 25000, default_max_loss: 2500000, settlement_timer_seconds: 3600 }; // current = { kind, id, refresh }
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const nf = (n, d = 2) => Number(n).toLocaleString('pt-BR', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -546,10 +546,10 @@ async function pagePortfolio() {
         <div class="card stat"><div class="lbl">Patrimônio total</div><div class="val">${F(p.total)}</div></div>
         <div class="card stat"><div class="lbl">Lucro / prejuízo</div><div class="val ${cls(p.pnl)}">${SF(p.pnl)}</div></div>
         <div class="card stat"><div class="lbl">Taxas pagas</div><div class="val">${F(p.fees)}</div></div>
-        <div class="card stat"><div class="lbl">Rendimento recebido</div><div class="val">${F(p.interest_total)}</div></div>
-        <div class="card stat"><div class="lbl">Rendimento do mês (a receber)</div><div class="val">${F(p.interest_accrued)}</div></div>
+        ${p.interest_enabled || p.interest_total ? `<div class="card stat"><div class="lbl">Rendimento recebido</div><div class="val">${F(p.interest_total)}</div></div>` : ''}
+        ${p.interest_enabled ? `<div class="card stat"><div class="lbl">Rendimento do mês (a receber)</div><div class="val">${F(p.interest_accrued)}</div></div>` : ''}
       </div>
-      <p class="small muted">Rendimento de ${nf(p.interest_apy * 100, 2)}% ao ano sobre saldo + garantias + posições, calculado todo dia e pago no último dia do mês (saldo médio mínimo de ${F(cfg.interest_min_avg)} Fichas). Bônus e rendimento não contam como lucro.</p>
+      <p class="small muted">${p.interest_enabled ? `Rendimento de ${nf(p.interest_apy * 100, 2)}% ao ano sobre saldo + garantias + posições, calculado todo dia e pago no último dia do mês (saldo médio mínimo de ${F(cfg.interest_min_avg)} Fichas). Bônus e rendimento não contam como lucro.` : 'Bônus não conta como lucro.'}</p>
       <div class="card"><h2>Posições</h2>${p.positions.length ? `<div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Lado</th><th class="num">Contratos</th>
         <th class="num">Custo médio</th><th class="num">Preço atual</th><th class="num">Valor</th><th class="num">L/P</th><th class="num">Se acertar</th></tr></thead><tbody>
         ${p.positions.map(x => `<tr><td><a href="#/mercado/${x.market_id}" class="link">${esc(x.event_title)}${x.title !== x.event_title ? ' — ' + esc(x.title) : ''}</a></td>
@@ -1096,8 +1096,15 @@ async function pageAdminFees() {
 async function pageAdminSettings() {
   if (!me?.is_admin) { app.innerHTML = '<div class="empty">Apenas administradores.</div>'; return; }
   current = { kind: 'admin' };
-  const show = (s, v) => s.unit === 'fichas' ? nf(v / 100, 2) : s.unit === 'pct' ? nf(v * 100, 2) : String(v);
+  const show = (s, v) => s.unit === 'bool' ? (Number(v) ? 'Ligado' : 'Desligado') : s.unit === 'fichas' ? nf(v / 100, 2) : s.unit === 'pct' ? nf(v * 100, 2) : String(v);
   const unitLbl = { fichas: 'Fichas', pct: '%', seg: 'segundos' };
+  const field = s => s.unit === 'bool'
+    ? `<div style="grid-column:1/-1"><label class="check" style="display:flex;gap:10px;align-items:center;font-weight:600">
+        <input type="checkbox" id="p_${s.key}" data-key="${s.key}" style="width:auto" ${s.value ? 'checked' : ''}> ${esc(s.label)}</label>
+        <div class="small muted">Desligado (padrão): ninguém recebe rendimento e o assunto some do site. Ligado: saldo, garantias e posições rendem a taxa abaixo, calculada todo dia e paga no último dia do mês.</div></div>`
+    : `<div><label for="p_${s.key}">${esc(s.label)} (${unitLbl[s.unit]})</label>
+          <input id="p_${s.key}" data-key="${s.key}" type="number" step="any" value="${show(s, s.value).replace(/\./g, '').replace(',', '.')}">
+          <div class="small muted">Padrão: ${show(s, s.default)}</div></div>`;
   const render = async () => {
     const r = await api('/admin/settings');
     const byKey = Object.fromEntries(r.settings.map(s => [s.key, s]));
@@ -1105,15 +1112,17 @@ async function pageAdminSettings() {
       <h1>Parâmetros da plataforma</h1>
       <p class="muted">Mudam na hora, sem mexer no código. Quem já tem conta continua com as Fichas iniciais que recebeu (o lucro no ranking é calculado contra esse valor). Toda mudança fica registrada abaixo.</p>
       <form id="fSet" class="card section"><div class="form-grid">
-        ${r.settings.map(s => `<div><label for="p_${s.key}">${esc(s.label)} (${unitLbl[s.unit]})</label>
-          <input id="p_${s.key}" data-key="${s.key}" type="number" step="any" value="${show(s, s.value).replace(/\./g, '').replace(',', '.')}">
-          <div class="small muted">Padrão: ${show(s, s.default)}</div></div>`).join('')}
+        ${r.settings.map(field).join('')}
       </div><button class="btn btn-primary" style="margin-top:12px">Salvar alterações</button><div class="err" id="pErr"></div></form>
       <div class="card section"><h2>Histórico de mudanças</h2>
         ${r.log.length ? r.log.map(l => { const s = byKey[l.key]; return `<div class="kv"><span>${fmtDT(l.created_at)} · ${esc(l.name || '')}</span><b>${esc(s?.label || l.key)}: ${s ? show(s, l.old_value) : l.old_value} → ${s ? show(s, l.new_value) : l.new_value}</b></div>`; }).join('') : '<p class="muted">Nenhuma mudança ainda.</p>'}</div>`;
     $('#fSet').onsubmit = async e => { e.preventDefault();
       const body = {};
-      for (const inp of $$('#fSet [data-key]')) { const s = byKey[inp.dataset.key]; if (inp.value !== '' && Number(inp.value) !== Number(show(s, s.value).replace(/\./g, '').replace(',', '.'))) body[s.key] = inp.value; }
+      for (const inp of $$('#fSet [data-key]')) {
+        const s = byKey[inp.dataset.key];
+        if (s.unit === 'bool') { if (inp.checked !== !!s.value) body[s.key] = inp.checked ? 1 : 0; continue; }
+        if (inp.value !== '' && Number(inp.value) !== Number(show(s, s.value).replace(/\./g, '').replace(',', '.'))) body[s.key] = inp.value;
+      }
       if (!Object.keys(body).length) { toast('Nada mudou.'); return; }
       try { const out = await api('/admin/settings', { method: 'POST', body }); cfg = await api('/config');
         toast(`${out.changed} parâmetro(s) salvo(s).`); render(); } catch (err) { $('#pErr').textContent = err.message; } };
@@ -1148,8 +1157,8 @@ function pageHelp() {
       <li><b>Cancelar se pausar</b>: se o mercado for pausado, só as ordens marcadas assim são canceladas; as outras esperam a volta.</li></ul>
     <h2>Combos</h2>
     <p>Junte de 2 a 10 previsões de eventos diferentes. O combo paga 100¢ por contrato se todas as pernas acertarem e 0 se qualquer uma errar. Você pede cotação e, como na Kalshi, qualquer participante pode cotar, além do formador automático. Você escolhe a melhor cotação e o lado: Sim (todas acertam) ou Não (alguma erra). Combos fechados com o formador automático podem ser vendidos de volta a ele; os fechados com outra pessoa ficam até o resultado.</p>
-    <h2>Rendimento (APY)</h2>
-    <p>Como na Kalshi, seu saldo, suas garantias e suas posições rendem <b>${nf(cfg.interest_apy * 100, 2)}% ao ano</b>. O rendimento é calculado todo dia pelo valor da carteira e pago no último dia do mês, para quem teve saldo médio de pelo menos ${F(cfg.interest_min_avg)} Fichas. Rendimento não conta como lucro no ranking.</p>
+    ${cfg.interest_enabled ? `<h2>Rendimento (APY)</h2>
+    <p>Como na Kalshi, seu saldo, suas garantias e suas posições rendem <b>${nf(cfg.interest_apy * 100, 2)}% ao ano</b>. O rendimento é calculado todo dia pelo valor da carteira e pago no último dia do mês, para quem teve saldo médio de pelo menos ${F(cfg.interest_min_avg)} Fichas. Rendimento não conta como lucro no ranking.</p>` : ''}
     <h2>Garantia (colateral)</h2>
     <p>Ao colocar uma ordem limitada de compra, o valor máximo (preço × contratos) fica travado como garantia. Ao executar ou cancelar, o que sobrar volta para o seu saldo. Vendas de contratos que você já tem não travam garantia.</p>
     <h2>Taxas (fórmula da Kalshi)</h2>

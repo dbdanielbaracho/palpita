@@ -382,7 +382,17 @@ test('combos: uma perna errada perde o combo; venda de volta ao formador', async
   assert.equal((await C('/combos/quote', 'POST', { qty: 1, legs: [{ marketId: l3, side: 'YES' }, { marketId: l3, side: 'NO' }] })).status, 400);
 });
 
-test('rendimento (APY): acumula por dia e paga no fim do mês, fora do lucro do ranking', async () => {
+test('rendimento (APY) vem desligado: nada acumula nem é pago até o admin ligar', async () => {
+  assert.equal((await B('/config')).interest_enabled, false);
+  assert.equal((await B('/portfolio')).interest_enabled, false);
+  assert.equal((await A('/admin/interest/run', 'POST', { day: '2026-11-30' })).status, 400);
+  assert.equal((await B('/portfolio')).interest_total, 0);
+  assert.equal((await B('/admin/settings', 'POST', { interest_enabled: 1 })).status, 403); // só o admin liga
+});
+
+test('rendimento (APY) ligado pelo admin: acumula por dia e paga no fim do mês, fora do lucro do ranking', async () => {
+  assert.equal((await A('/admin/settings', 'POST', { interest_enabled: 1 })).changed, 1);
+  assert.equal((await B('/config')).interest_enabled, true);
   const b0 = await bal(B);
   const r = await A('/admin/interest/run', 'POST', { day: '2026-11-30' });
   assert.equal(r.day, '2026-11-30');
@@ -392,6 +402,10 @@ test('rendimento (APY): acumula por dia e paga no fim do mês, fora do lucro do 
   assert.equal(pf.pnl, pf.total - 100000 - pf.bonus - pf.interest_total);
   const again = await A('/admin/interest/run', 'POST', { day: '2026-11-30' });
   assert.equal(again.users, 0); // não acumula duas vezes o mesmo dia
+  assert.equal((await B('/portfolio')).interest_total, pf.interest_total);
+  // desligando de novo: o que já foi pago fica; nada novo acumula
+  assert.equal((await A('/admin/settings', 'POST', { interest_enabled: 0 })).changed, 1);
+  assert.equal((await A('/admin/interest/run', 'POST', { day: '2026-12-31' })).status, 400);
   assert.equal((await B('/portfolio')).interest_total, pf.interest_total);
 });
 

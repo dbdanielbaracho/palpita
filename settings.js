@@ -6,10 +6,11 @@ const envNum = (name, def) => {
   return process.env[name] !== undefined && process.env[name] !== '' && Number.isFinite(v) ? v : def;
 };
 
-// unit: 'fichas' = guardado em centavos e mostrado em Fichas; 'pct' = fração (0,035) mostrada como %; 'seg' = segundos
+// unit: 'fichas' = guardado em centavos e mostrado em Fichas; 'pct' = fração (0,035) mostrada como %; 'seg' = segundos; 'bool' = 0 desligado / 1 ligado
 const DEFS = {
   start_balance:           { label: 'Fichas ao criar a conta', unit: 'fichas', def: 100000, min: 0, max: 100000000 },
   daily_bonus:             { label: 'Bônus diário', unit: 'fichas', def: 5000, min: 0, max: 10000000 },
+  interest_enabled:        { label: 'Rendimento das Fichas (APY) ligado', unit: 'bool', def: 0, min: 0, max: 1 },
   interest_apy:            { label: 'Rendimento ao ano (APY)', unit: 'pct', def: envNum('INTEREST_APY', 0.035), min: 0, max: 0.5 },
   interest_min_avg:        { label: 'Saldo médio mínimo para render', unit: 'fichas', def: 25000, min: 0, max: 100000000 },
   combo_spread:            { label: 'Margem do formador nos combos', unit: 'pct', def: 0.05, min: 0, max: 0.5 },
@@ -39,6 +40,7 @@ function list() {
 function parseInput(key, raw) {
   const d = DEFS[key];
   if (!d) throw Object.assign(new Error(`Parâmetro desconhecido: ${key}`), { status: 400 });
+  if (d.unit === 'bool') return raw === true || raw === 1 || raw === '1' || raw === 'true' ? 1 : 0;
   const n = Number(String(raw).replace(',', '.'));
   if (!Number.isFinite(n)) throw Object.assign(new Error(`Valor inválido para "${d.label}".`), { status: 400 });
   const v = d.unit === 'fichas' ? Math.round(n * 100) : d.unit === 'pct' ? n / 100 : Math.round(n);

@@ -131,6 +131,7 @@ Valores que antes estavam fixos no código agora ficam na tabela `settings` e mu
 |---|---|
 | Fichas ao criar a conta | 1.000 |
 | Bônus diário | 50 Fichas |
+| Rendimento das Fichas (APY) ligado | **Desligado** (v4.3) |
 | Rendimento ao ano (APY) | 3,5% (ou `INTEREST_APY`, se existir) |
 | Saldo médio mínimo para render | 250 Fichas |
 | Margem do formador nos combos | 5% |
@@ -209,7 +210,10 @@ Valores que antes estavam fixos no código agora ficam na tabela `settings` e mu
 - **Limite de perda:** cada pessoa pode ter no máximo **25.000 Fichas** de custo em combos abertos com as mesmas pernas. *Decisão do Palpita: a Kalshi não publica o limite de combos.*
 - **Perna anulada:** o combo é desfeito e cada lado recebe de volta o que pagou; a taxa volta para quem a pagou. *Decisão do Palpita: a Kalshi não documenta esse caso.*
 
-### 2.9.3 Rendimento (APY), como na Kalshi
+### 2.9.3 Rendimento (APY), como na Kalshi — opcional, desligado por padrão (v4.3)
+- **Decisão do dono (v4.3): o rendimento vem DESLIGADO.** O administrador liga ou desliga em **Painel → Parâmetros → "Rendimento das Fichas (APY) ligado"** (parâmetro `interest_enabled`).
+  - **Desligado:** nada acumula, nada é pago, e o rendimento some da carteira e do "Como funciona" (quem já recebeu algo continua vendo "Rendimento recebido"). O valor diário da carteira continua registrado, sem rendimento. Se estiver desligado no último dia do mês, o acumulado do mês é zerado sem pagar.
+  - **Ligado:** funciona como abaixo.
 - **3,5% ao ano** (variável `INTEREST_APY`), sobre **saldo + garantias de ordens + posições + combos**, avaliados pelo último preço.
 - Calculado **todo dia** (fechamento do dia, horário de Brasília) e **pago no último dia do mês**.
 - Recebe quem teve **valor médio no mês de pelo menos 250 Fichas** (a Kalshi exige US$ 250); abaixo disso, o acumulado do mês é perdido.
@@ -570,6 +574,7 @@ Concluído nas v3.2 a v3.7: ~~pausa geral~~, ~~ordens em lote~~, ~~grupos de ord
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 | 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
+| 15/12/2026 | **4.3** | **Rendimento (APY) virou opção do administrador, desligado por padrão:** chave liga/desliga em Painel → Parâmetros (com histórico); desligado, nada acumula nem é pago e o assunto some do site; `POST /api/admin/interest/run` recusa enquanto estiver desligado. 58 + 6 + 12 testes. |
 | 15/12/2026 | **4.2** | **Frações de contrato e décimos de centavo, como a Kalshi:** quantidades de 0,01 em 0,01 contrato, 10 grades de preço por mercado (botão "Grade" no Admin), arredondamento de varejo da Kalshi com sobra guardada na ordem e devolvida em centavos inteiros, cancelamento `tick_size_change` ao mudar a grade. Migração v12→v13 com cópia das tabelas e conferência dos totais. O backup do Railway não foi possível (só no plano Pro). 57 + 6 + 12 testes. |
 | 15/12/2026 | **4.1** | **Site fechado, a pedido do dono:** tudo pede login (API e tempo real), só convidados criam conta (Admin → Convidados; vale também para o "Continuar com Google"), contas existentes continuam entrando, fora das buscas (`noindex` e `robots.txt`). `PUBLIC_SITE=true` reabre. 53 testes. |
 | 15/12/2026 | **4.0** | **Taxas parametrizadas como na Kalshi e parâmetros no painel:** séries com tipo de taxa e multiplicador, ajuste por evento, mudanças de taxa imediatas ou agendadas (aplicadas sozinhas pelo agendador, com histórico e cancelamento), garantia de maker completada ou ordem cancelada quando a taxa sobe, novas telas "Séries e taxas" e "Parâmetros", API `/api/series`, `/api/series/fee_changes`, `/api/events/fee_changes`, `/api/config`. Fichas iniciais por conta. Migração v11→v12 sem perda de dados (eventos atuais ficam sem série e mantêm suas taxas). 52 + 6 + 12 testes. |

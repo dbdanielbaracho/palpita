@@ -471,7 +471,7 @@ function marketView(m, book) {
 
 app.get('/api/categories', (req, res) => res.json(CATEGORIES));
 // Parâmetros públicos (os textos do site usam estes valores, não números fixos)
-app.get('/api/config', (req, res) => res.json({ start_balance: P('start_balance'), daily_bonus: P('daily_bonus'), interest_apy: P('interest_apy'),
+app.get('/api/config', (req, res) => res.json({ start_balance: P('start_balance'), daily_bonus: P('daily_bonus'), interest_enabled: !!P('interest_enabled'), interest_apy: P('interest_apy'),
   interest_min_avg: P('interest_min_avg'), default_max_loss: P('default_max_loss'), settlement_timer_seconds: P('settlement_timer_seconds') }));
 
 app.get('/api/events', wrap(async (req, res) => {
@@ -747,7 +747,7 @@ app.get('/api/portfolio', auth, wrap(async (req, res) => {
   const extras = u.bonus_total + u.interest_total;
   const comboFees = (await pool.query('SELECT COALESCE(SUM(fee),0)::bigint AS f FROM combos WHERE COALESCE(fee_payer, user_id)=$1', [req.user.id])).rows[0].f;
   res.json({ balance: req.user.balance, reserved, invested, total, bonus: u.bonus_total, interest_total: u.interest_total,
-    interest_accrued: Math.floor(u.interest_accrued), interest_apy: P('interest_apy'), start_balance: Number(u.start_balance), pnl: total - Number(u.start_balance) - extras,
+    interest_accrued: Math.floor(u.interest_accrued), interest_enabled: !!P('interest_enabled'), interest_apy: P('interest_apy'), start_balance: Number(u.start_balance), pnl: total - Number(u.start_balance) - extras,
     fees: fees + comboFees, positions, trades, settlements, combos });
 }));
 
@@ -1092,7 +1092,8 @@ async function runInterestDay(day) {           // day = 'AAAA-MM-DD' (fechamento
   const list = await portfolioValueAll();
   let accrued = 0;
   for (const u of list) {
-    const a = u.value * P('interest_apy') / 365;
+    // Rendimento é opção do administrador (Painel → Parâmetros). Desligado: registra o valor do dia, sem acumular.
+    const a = P('interest_enabled') ? u.value * P('interest_apy') / 365 : 0;
     const r = await pool.query(`INSERT INTO portfolio_daily (user_id, day, value, accrued) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, [u.id, day, u.value, a]);
     if (r.rowCount) { await pool.query('UPDATE users SET interest_accrued=interest_accrued+$2 WHERE id=$1', [u.id, a]); accrued++; }
   }
@@ -1110,7 +1111,8 @@ async function runInterestDay(day) {           // day = 'AAAA-MM-DD' (fechamento
            AND to_char(pd.day,'YYYY-MM')=$1 WHERE u.is_bot=FALSE GROUP BY u.id, u.interest_accrued`, [month])).rows;
         for (const u of rows) {
           const amount = Math.floor(u.interest_accrued);
-          if (Number(u.avg) >= P('interest_min_avg') && amount > 0) {
+          // Desligado no fim do mês: nada é pago e o acumulado do mês é zerado logo abaixo
+          if (P('interest_enabled') && Number(u.avg) >= P('interest_min_avg') && amount > 0) {
             await client.query('UPDATE users SET balance=balance+$2, interest_total=interest_total+$2 WHERE id=$1', [u.id, amount]);
             await client.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)',
               [u.id, `Rendimento de ${month}: você recebeu ${(amount / 100).toFixed(2)} Fichas (${(P('interest_apy') * 100).toFixed(2)}% ao ano sobre saldo e posições).`, '#/carteira']);
@@ -1421,6 +1423,7 @@ app.post('/api/admin/users/:id/reset-link', auth, adminOnly, wrap(async (req, re
 app.post('/api/admin/interest/run', auth, adminOnly, wrap(async (req, res) => {
   const day = String(req.body.day || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new HttpError(400, 'Informe o dia no formato AAAA-MM-DD.');
+  if (!P('interest_enabled')) throw new HttpError(400, 'O rendimento está desligado. Ligue em Painel → Parâmetros.');
   res.json(await runInterestDay(day));
 }));
 app.get('/api/admin/allowlist', auth, adminOnly, wrap(async (req, res) => {
@@ -1509,7 +1512,7 @@ async function scheduler() {
 
 init().then(async () => {
   await settings.load(pool);
-  app.listen(PORT, () => console.log(`Palpita v4.2 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v4.3 rodando na porta ${PORT}`));
   setInterval(scheduler, Number(process.env.SCHEDULER_MS) || 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);
