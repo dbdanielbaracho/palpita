@@ -626,7 +626,8 @@ async function pageAuth(params) {
         <label for="password">Senha</label><input id="password" type="password" required minlength="6" autocomplete="${reg ? 'new-password' : 'current-password'}">
         <button class="btn btn-primary btn-block" style="margin-top:16px">${reg ? 'Criar conta' : 'Entrar'}</button>
         <div class="err" id="authErr"></div></form>
-      <div class="switch">${reg ? 'Já tem conta? <a id="sw">Entrar</a>' : 'Novo por aqui? <a id="sw">Criar conta</a> · <a href="#/esqueci">Esqueci minha senha</a>'}</div></div>`;
+      <div class="switch">${reg ? 'Já tem conta? <a id="sw">Entrar</a>' : 'Novo por aqui? <a id="sw">Criar conta</a> · <a href="#/esqueci">Esqueci minha senha</a>'}</div>
+      <div class="switch" style="font-size:.8rem;opacity:.75">Ao continuar, você aceita os <a href="/termos.html" target="_blank">Termos de Uso</a> e a <a href="/privacidade.html" target="_blank">Política de Privacidade</a>.</div></div>`;
     $('#sw').onclick = () => { mode = reg ? 'login' : 'register'; render(); };
     $('#authForm').onsubmit = async e => {
       e.preventDefault();
