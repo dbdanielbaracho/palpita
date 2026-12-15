@@ -142,7 +142,8 @@ async function notify(client, userId, text, link = '') {
 
 // Executa a parte de UM lado de um negócio: paga, aplica netting, atualiza posição.
 // Retorna false se o participante não tiver saldo (nada é alterado nesse caso).
-async function applySide(client, order, qty, price, feeCents) {
+// floor = piso de liquidação do mercado (escalar): quem compra Sim paga preço − piso, e cada par compensado paga 100 − piso.
+async function applySide(client, order, qty, price, feeCents, floor = 0) {
   const pos = await getPosition(client, order.user_id, order.market_id);
   const side = order.side;
   const oppQty = side === 'YES' ? pos.no_qty : pos.yes_qty;
@@ -152,9 +153,10 @@ async function applySide(client, order, qty, price, feeCents) {
   const coveredUse = Math.min(qty, order.covered_remaining);
   const uncovered = qty - coveredUse;
   // A reserva cobre o preço da parte descoberta e a taxa de maker (ver makerFeeReserve)
-  const fromReserve = Math.min(order.reserved, uncovered * order.price + feeCents);
+  const adj = side === 'YES' ? floor : 0, cp = price - adj, pair = 100 - floor;
+  const fromReserve = Math.min(order.reserved, uncovered * (order.price - adj) + feeCents);
 
-  const delta = fromReserve - qty * price - feeCents + 100 * netted;
+  const delta = fromReserve - qty * cp - feeCents + pair * netted;
   // Verifica saldo: libera a reserva usada e cobra o custo; o netting devolve 100¢ por par.
   if (!(await moveBalance(client, order.user_id, delta))) return false;
 
@@ -166,11 +168,11 @@ async function applySide(client, order, qty, price, feeCents) {
   if (netted > 0) {
     const oCost = side === 'YES' ? no_cost : yes_cost;
     const portion = Math.round(oCost * netted / oppQty);
-    realized += 100 * netted - portion - netted * price;
+    realized += pair * netted - portion - netted * cp;
     if (side === 'YES') { no_qty -= netted; no_cost -= portion; } else { yes_qty -= netted; yes_cost -= portion; }
   }
   const rest = qty - netted;
-  if (side === 'YES') { yes_qty += rest; yes_cost += rest * price; } else { no_qty += rest; no_cost += rest * price; }
+  if (side === 'YES') { yes_qty += rest; yes_cost += rest * cp; } else { no_qty += rest; no_cost += rest * cp; }
   realized -= feeCents; fees_paid += feeCents;
 
   await client.query(
@@ -257,6 +259,12 @@ async function placeOrder(client, p) {
   await checkExchange(client);
   const m = await getMarket(client, p.marketId);
   const why = tradable(m); if (why) throw new TradeError(why);
+  // Piso de liquidação (como na Kalshi): Sim acima do piso; Não abaixo de 100 − piso; quem compra Sim paga preço − piso
+  const floor = floorOf(m);
+  if (type === 'market' && side === 'NO') price = Math.min(price, 99 - floor);
+  if (floor && side === 'YES' && price <= floor) throw new TradeError(`Este mercado tem piso de ${floor}¢: o preço do Sim precisa ser maior que ${floor}¢.`);
+  if (floor && side === 'NO' && price >= 100 - floor) throw new TradeError(`Este mercado tem piso de ${floor}¢: o preço do Não precisa ser menor que ${100 - floor}¢.`);
+  const eff = pr => side === 'YES' ? pr - floor : pr;
   const user = (await client.query('SELECT id, balance, is_bot FROM users WHERE id=$1', [p.userId])).rows[0];
   const groupId = p.orderGroupId != null && p.orderGroupId !== '' ? Number(p.orderGroupId) : null;
   if (groupId !== null) {
@@ -294,16 +302,16 @@ async function placeOrder(client, p) {
       if (need <= 0) break;
       if (mk.user_id === p.userId) { if (stp === 'maker') continue; break; }
       let q = mk.remaining; const s = Math.min(skip, q); skip -= s; q -= s;
-      const u = Math.min(need, q); newCost += u * (100 - mk.price); need -= u;
+      const u = Math.min(need, q); newCost += u * eff(100 - mk.price); need -= u;
     }
-    if (tif === 'gtc') newCost += need * price;
+    if (tif === 'gtc') newCost += need * eff(price);
     const exposure = pos.yes_cost + pos.no_cost + resv + newCost;
     if (exposure > m.max_loss_limit)
       throw new TradeError(`Limite de posição deste mercado: perda máxima de ${(m.max_loss_limit / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2 })} Fichas.`);
   }
 
   if (type === 'limit' && tif === 'gtc') {
-    const needGtc = (wanted - covered) * price + makerFeeReserve(m.maker_fee_rate, wanted, price);
+    const needGtc = (wanted - covered) * eff(price) + makerFeeReserve(m.maker_fee_rate, wanted, price);
     if (user.balance < needGtc)
       throw new TradeError(`Saldo insuficiente. Esta ordem precisa de ${(needGtc / 100).toFixed(2)} Fichas de garantia.`);
   }
@@ -317,7 +325,7 @@ async function placeOrder(client, p) {
       if (left <= 0) break;
       if (mk.user_id === p.userId) { if (stp === 'maker') continue; break; }
       const q = Math.min(left, mk.remaining), tp = 100 - mk.price;
-      cost += q * tp; exact += feeExact(m.taker_fee_rate, q, tp); left -= q;
+      cost += q * eff(tp); exact += feeExact(m.taker_fee_rate, q, tp); left -= q;
     }
     if (left > 0) throw new TradeError('Tudo ou nada: não há contratos suficientes no livro para executar a ordem inteira agora.');
     const total = cost + Math.ceil(exact - 1e-9);
@@ -331,7 +339,7 @@ async function placeOrder(client, p) {
     [p.userId, m.id, side, price, wanted, covered, type, tif, expiresAt, postOnly, reduceOnly, maxCost, clientOrderId, stp, cancelOnPause, groupId]);
   const order = ins.rows[0];
 
-  let filled = 0, spent = 0, fees = 0, lastYes = null, stoppedForFunds = false, selfStop = false;
+  let filled = 0, spent = 0, spentEff = 0, fees = 0, lastYes = null, stoppedForFunds = false, selfStop = false;
   const makerFills = new Map(), groupsHit = new Set();
 
   for (const mk of book) {
@@ -348,11 +356,11 @@ async function placeOrder(client, p) {
       const tf = orderFee(order, m.taker_fee_rate, q, tPrice);
       await client.query('SAVEPOINT fill');
       const oSnap = { ...order };
-      const okT = await applySide(client, order, q, tPrice, tf.fee);
+      const okT = await applySide(client, order, q, tPrice, tf.fee, floor);
       if (!okT) { await client.query('ROLLBACK TO SAVEPOINT fill'); Object.assign(order, oSnap); q = Math.floor(q / 2); continue; }
       const mf = orderFee(mk, m.maker_fee_rate, q, mk.price);
       const mkSnap = { ...mk };
-      const okM = await applySide(client, mk, q, mk.price, mf.fee);
+      const okM = await applySide(client, mk, q, mk.price, mf.fee, floor);
       if (!okM) {
         await client.query('ROLLBACK TO SAVEPOINT fill');
         Object.assign(order, oSnap); Object.assign(mk, mkSnap);
@@ -372,7 +380,7 @@ async function placeOrder(client, p) {
       for (const g of [order.order_group_id, mk.order_group_id]) if (g) {
         await client.query('INSERT INTO order_group_fills (group_id, qty) VALUES ($1,$2)', [g, q]); groupsHit.add(g);
       }
-      filled += q; spent += q * tPrice; fees += tf.fee; lastYes = yesPrice;
+      filled += q; spent += q * tPrice; spentEff += q * eff(tPrice); fees += tf.fee; lastYes = yesPrice;
       const agg = makerFills.get(mk.id) || { user: mk.user_id, side: mk.side, qty: 0, price: mk.price };
       agg.qty += q; makerFills.set(mk.id, agg);
       break;
@@ -386,7 +394,7 @@ async function placeOrder(client, p) {
   // O que sobrou: 'gtc' fica no livro com garantia travada; 'ioc' e mercado cancelam o resto
   if (order.remaining > 0 && tif === 'gtc' && !selfStop) {
     const uncovered = Math.max(0, order.remaining - order.covered_remaining);
-    const need = uncovered * price + makerFeeReserve(m.maker_fee_rate, order.remaining, price);
+    const need = uncovered * eff(price) + makerFeeReserve(m.maker_fee_rate, order.remaining, price);
     if (await moveBalance(client, order.user_id, -need)) { order.reserved += need; order.status = 'open'; }
     else { order.status = 'cancelled'; order.cancel_reason = 'insufficient_funds'; }
   } else if (order.remaining > 0) {
@@ -414,7 +422,7 @@ async function placeOrder(client, p) {
   if (filled === 0 && stoppedForFunds && tif !== 'gtc') throw new TradeError('Saldo insuficiente para executar.');
 
   return { orderId: order.id, status: order.status, filled, resting: order.status === 'open' ? order.remaining : 0,
-    avgPrice: filled ? spent / filled : 0, cost: spent, fees, marketId: m.id, cancelReason: order.cancel_reason || null,
+    avgPrice: filled ? spent / filled : 0, cost: spentEff, fees, marketId: m.id, cancelReason: order.cancel_reason || null,
     clientOrderId };
 }
 
@@ -451,7 +459,7 @@ async function amendOrder(client, orderId, userId, { price, qty }) {
     o.covered_remaining -= (dec - fromUnc);
     // Garantia que continua necessária: preço da parte descoberta + taxa máxima de maker do que sobrou
     const mk = await getMarket(client, o.market_id);
-    const needed = (newQty - o.covered_remaining) * o.price + makerFeeReserve(mk.maker_fee_rate, newQty, o.price);
+    const needed = (newQty - o.covered_remaining) * (o.price - (o.side === 'YES' ? floorOf(mk) : 0)) + makerFeeReserve(mk.maker_fee_rate, newQty, o.price);
     const release = Math.max(0, o.reserved - needed);
     if (release > 0) await moveBalance(client, o.user_id, release);
     o.reserved -= release;
@@ -527,7 +535,7 @@ function resultOf(m, outcome, value) {
   if (m.kind === 'scalar') {
     if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) throw new TradeError('Informe o valor apurado.');
     value = Number(value);
-    const yesPay = scalarYesPayout(m, value);
+    const yesPay = Math.max(floorOf(m), scalarYesPayout(m, value)); // o Sim nunca vale menos que o piso já garantido
     return { outcome: yesPay >= 50 ? 'YES' : 'NO', yesPay, value };
   }
   if (outcome !== 'YES' && outcome !== 'NO') throw new TradeError('Resultado deve ser SIM ou NÃO.');
@@ -639,6 +647,38 @@ async function finalizeDue(client) {
   return due.length;
 }
 
+function floorOf(m) { return m && m.kind === 'scalar' ? (m.settlement_floor || 0) : 0; }
+// Subir o piso de liquidação (como na Kalshi): quem tem Sim recebe a diferença × contratos na hora; ordens de Sim
+// no piso ou abaixo e de Não em 100 − piso ou acima são canceladas; as outras ordens de Sim devolvem a garantia que sobrou.
+async function raiseFloor(client, marketId, newFloor) {
+  await lock(client);
+  const m = await getMarket(client, marketId);
+  if (m.kind !== 'scalar') throw new TradeError('Piso de liquidação só existe em mercado escalar.');
+  if (m.status !== 'open' && m.status !== 'closed') throw new TradeError('O resultado deste mercado já foi definido.');
+  newFloor = Number(newFloor);
+  const old = m.settlement_floor || 0;
+  if (!Number.isInteger(newFloor) || newFloor <= old || newFloor > 98) throw new TradeError(`O novo piso precisa ser um número inteiro maior que ${old}¢ e no máximo 98¢.`);
+  const d = newFloor - old;
+  const pos = (await client.query('SELECT user_id, yes_qty FROM positions WHERE market_id=$1 AND yes_qty>0', [marketId])).rows;
+  let credited = 0;
+  for (const p of pos) {
+    await moveBalance(client, p.user_id, d * p.yes_qty); credited += d * p.yes_qty;
+    await client.query('UPDATE positions SET realized=realized+$3 WHERE user_id=$1 AND market_id=$2', [p.user_id, marketId, d * p.yes_qty]);
+    await notify(client, p.user_id, `O piso de "${m.title}" subiu para ${newFloor}¢. Você recebeu ${(d * p.yes_qty / 100).toFixed(2)} Fichas pelos seus ${p.yes_qty} contratos de Sim.`, `#/mercado/${marketId}`);
+  }
+  let cancelled = 0;
+  const open = (await client.query(`SELECT * FROM orders WHERE market_id=$1 AND status='open'`, [marketId])).rows;
+  for (const o of open) {
+    if ((o.side === 'YES' && o.price <= newFloor) || (o.side === 'NO' && o.price >= 100 - newFloor)) { await cancelOrderRow(client, o, 'floor_raised'); cancelled++; continue; }
+    if (o.side === 'YES') {
+      const back = Math.min(o.reserved, d * Math.max(0, o.remaining - o.covered_remaining));
+      if (back > 0) { await moveBalance(client, o.user_id, back); o.reserved -= back; await saveOrder(client, o); }
+    }
+  }
+  await client.query('UPDATE markets SET settlement_floor=$2 WHERE id=$1', [marketId, newFloor]);
+  return { settlement_floor: newFloor, credited, cancelled };
+}
+
 async function closeMarket(client, marketId) {
   await lock(client);
   const m = await getMarket(client, marketId);
@@ -678,7 +718,7 @@ async function settleMarket(client, marketId, outcome, cascade = true, value = n
   if (m.kind === 'scalar') {
     if (value === null || value === undefined || !Number.isFinite(Number(value))) throw new TradeError('Informe o valor apurado.');
     value = Number(value);
-    yesPay = scalarYesPayout(m, value);
+    yesPay = Math.max(floorOf(m), scalarYesPayout(m, value));
     outcome = yesPay >= 50 ? 'YES' : 'NO';
   } else {
     if (outcome !== 'YES' && outcome !== 'NO') throw new TradeError('Resultado deve ser SIM ou NÃO.');
@@ -689,7 +729,8 @@ async function settleMarket(client, marketId, outcome, cascade = true, value = n
   let paid = 0, winners = 0;
   const desc = m.kind === 'scalar' ? `com valor ${value}${m.unit} (Sim paga ${yesPay}¢, Não paga ${100 - yesPay}¢)` : `como ${outcome === 'YES' ? 'SIM' : 'NÃO'}`;
   for (const p of rows) {
-    const payout = p.yes_qty * yesPay + p.no_qty * (100 - yesPay);
+    const fl = floorOf(m);
+    const payout = p.yes_qty * (yesPay - fl) + p.no_qty * (100 - yesPay);
     if (payout > 0) { await moveBalance(client, p.user_id, payout); winners++; paid += payout; }
     const realized = p.realized + payout - p.yes_cost - p.no_cost;
     await client.query(
@@ -758,17 +799,18 @@ async function quote(db, { userId, marketId, side, price, qty, type }) {
   const makers = (await db.query(
     `SELECT price, remaining FROM orders WHERE market_id=$1 AND side=$2 AND status='open' AND price >= $3 AND user_id<>$4
      ORDER BY price DESC, id ASC`, [marketId, side === 'YES' ? 'NO' : 'YES', 100 - price, userId || 0])).rows;
+  const fl = side === 'YES' ? floorOf(m) : 0;
   let left = qty, cost = 0, fees = 0, filled = 0;
   for (const mk of makers) {
     if (left <= 0) break;
     const q = Math.min(left, mk.remaining), tp = 100 - mk.price;
-    cost += q * tp; fees += feeExact(m.taker_fee_rate, q, tp); filled += q; left -= q;
+    cost += q * (tp - fl); fees += feeExact(m.taker_fee_rate, q, tp); filled += q; left -= q;
   }
   fees = Math.ceil(fees - 1e-9);
   const resting = type === 'limit' ? left : 0;
-  const restingCollateral = resting * price + makerFeeReserve(m.maker_fee_rate, resting, price);
+  const restingCollateral = resting * (price - fl) + makerFeeReserve(m.maker_fee_rate, resting, price);
   return { filled, avgPrice: filled ? cost / filled : 0, cost, fees, resting, restingCollateral,
-    total: cost + fees + restingCollateral, payoutIfWin: (filled + resting) * 100 };
+    total: cost + fees + restingCollateral, payoutIfWin: (filled + resting) * (100 - fl) };
 }
 
-module.exports = { determineMarket, finalizeMarket, disputeMarket, amendMarket, rejectDisputes, finalizeDue, voidMarket, orderGroupAction, orderGroupView, exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };
+module.exports = { raiseFloor, floorOf, determineMarket, finalizeMarket, disputeMarket, amendMarket, rejectDisputes, finalizeDue, voidMarket, orderGroupAction, orderGroupView, exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };

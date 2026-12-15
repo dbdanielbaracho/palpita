@@ -258,7 +258,7 @@ function marketView(m, book) {
     taker_fee_rate: m.taker_fee_rate, maker_fee_rate: m.maker_fee_rate, max_loss_limit: m.max_loss_limit,
     recurrence: m.recurrence, settled_at: m.settled_at,
     kind: m.kind || 'binary', floor_value: m.floor_value, cap_value: m.cap_value, unit: m.unit || '',
-    settle_value: m.settle_value, yes_payout: m.yes_payout, determined_at: m.determined_at, settle_after: m.settle_after,
+    settle_value: m.settle_value, yes_payout: m.yes_payout, settlement_floor: m.settlement_floor || 0, determined_at: m.determined_at, settle_after: m.settle_after,
   };
 }
 
@@ -473,10 +473,11 @@ app.get('/api/portfolio', auth, wrap(async (req, res) => {
     const side = p.yes_qty > 0 ? 'YES' : 'NO';
     const qty = side === 'YES' ? p.yes_qty : p.no_qty;
     const cost = side === 'YES' ? p.yes_cost : p.no_cost;
-    const price = side === 'YES' ? mv.chance : 100 - mv.chance;
+    const fl = side === 'YES' && mv.kind === 'scalar' ? (mv.settlement_floor || 0) : 0; // piso já pago ao dono do Sim
+    const price = side === 'YES' ? Math.max(0, mv.chance - fl) : 100 - mv.chance;
     const value = qty * price;
     return { market_id: p.market_id, event_id: p.event_id, title: p.title, event_title: p.event_title, status: mv.status,
-      side, qty, cost, avg: cost / qty, price, value, pnl: value - cost, payout: qty * 100 };
+      side, qty, cost, avg: cost / qty, price, value, pnl: value - cost, payout: qty * (100 - fl) };
   });
   const reserved = (await pool.query(`SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND status='open'`, [req.user.id])).rows[0].r;
   const trades = (await pool.query(
@@ -507,13 +508,14 @@ app.get('/api/leaderboard', wrap(async (req, res) => {
   const comboVal = await comboValuesByUser();
   const reserved = (await pool.query(`SELECT user_id, SUM(reserved)::bigint AS r FROM orders WHERE status='open' GROUP BY user_id`)).rows;
   const pos = (await pool.query(
-    `SELECT p.user_id, p.yes_qty, p.no_qty, m.id, m.status, m.close_at, m.last_price, m.initial_price, m.outcome, m.yes_payout
+    `SELECT p.user_id, p.yes_qty, p.no_qty, m.id, m.status, m.close_at, m.last_price, m.initial_price, m.outcome, m.yes_payout, m.kind, m.settlement_floor
      FROM positions p JOIN markets m ON m.id=p.market_id WHERE p.yes_qty>0 OR p.no_qty>0`)).rows;
   const books = await booksFor([...new Set(pos.map(p => p.id))]);
   const val = {};
   for (const p of pos) {
     const c = marketView(p, books.get(p.id)).chance;
-    val[p.user_id] = (val[p.user_id] || 0) + p.yes_qty * c + p.no_qty * (100 - c);
+    const fl = p.kind === 'scalar' ? (p.settlement_floor || 0) : 0;
+    val[p.user_id] = (val[p.user_id] || 0) + p.yes_qty * Math.max(0, c - fl) + p.no_qty * (100 - c);
   }
   const resv = Object.fromEntries(reserved.map(r => [r.user_id, r.r]));
   const list = users.map(u => ({ name: u.name, bonus: u.bonus, total: u.balance + (resv[u.id] || 0) + (val[u.id] || 0) + (comboVal.get(u.id) || 0) }))
@@ -660,7 +662,10 @@ async function portfolioValueAll() {
   const pos = (await pool.query(`SELECT user_id, market_id, yes_qty, no_qty FROM positions WHERE yes_qty>0 OR no_qty>0`)).rows;
   const ch = await chancesFor([...new Set(pos.map(p => p.market_id))]);
   const val = new Map();
-  for (const p of pos) { const c = ch.get(p.market_id).view.chance; val.set(p.user_id, (val.get(p.user_id) || 0) + p.yes_qty * c + p.no_qty * (100 - c)); }
+  for (const p of pos) {
+    const v = ch.get(p.market_id).view, c = v.chance, fl = v.kind === 'scalar' ? (v.settlement_floor || 0) : 0;
+    val.set(p.user_id, (val.get(p.user_id) || 0) + p.yes_qty * Math.max(0, c - fl) + p.no_qty * (100 - c));
+  }
   const cv = await comboValuesByUser();
   return users.map(u => ({ id: u.id, value: u.balance + (resv.get(u.id) || 0) + (val.get(u.id) || 0) + (cv.get(u.id) || 0) }));
 }
@@ -785,6 +790,40 @@ app.post('/api/admin/markets/:id/review', auth, adminOnly, wrap(async (req, res)
   await pool.query('UPDATE markets SET under_review=$2 WHERE id=$1', [id, !!req.body.under_review]);
   broadcast({ type: 'market', id }); res.json({ ok: true });
 }));
+app.post('/api/admin/markets/:id/floor', auth, adminOnly, wrap(async (req, res) => {
+  const r = await tx(client => engine.raiseFloor(client, int(req.params.id), req.body.settlement_floor));
+  if (BOT_ENABLED) scheduleBot(int(req.params.id));
+  broadcast({ type: 'market', id: int(req.params.id) }); res.json({ ok: true, ...r });
+}));
+// Faixa ou resultado criado sob demanda num evento que já existe (como as faixas novas da Kalshi)
+app.post('/api/admin/events/:id/markets', auth, adminOnly, wrap(async (req, res) => {
+  const evId = int(req.params.id);
+  const title = String(req.body.title || '').trim().slice(0, 200);
+  const price = int(req.body.price ?? 50);
+  if (!title) throw new HttpError(400, 'Dê um nome ao novo resultado ou faixa.');
+  if (!Number.isInteger(price) || price < 1 || price > 99) throw new HttpError(400, 'Preço inicial de 1¢ a 99¢.');
+  const id = await tx(async client => {
+    await engine.lock(client);
+    const ev = (await client.query('SELECT * FROM events WHERE id=$1', [evId])).rows[0];
+    if (!ev) throw new HttpError(404, 'Evento não encontrado.');
+    const sib = (await client.query('SELECT * FROM markets WHERE event_id=$1 ORDER BY sort DESC, id DESC', [evId])).rows;
+    const base = sib[0];
+    if (!base || base.kind === 'scalar') throw new HttpError(400, 'Só dá para adicionar resultados em eventos de Sim/Não ou de vários resultados.');
+    if (sib.some(m => m.title.toLowerCase() === title.toLowerCase())) throw new HttpError(400, 'Já existe um resultado com esse nome.');
+    if (sib.length >= 30) throw new HttpError(400, 'Máximo de 30 resultados por evento.');
+    if (sib.some(m => !['open', 'closed'].includes(m.status))) throw new HttpError(400, 'Este evento já tem resultado definido.');
+    if (new Date(base.close_at) <= new Date()) throw new HttpError(400, 'Este evento já encerrou.');
+    const rules = String(req.body.rules || '').trim() || `Resolve como SIM se o resultado for "${title}".`;
+    const nm = await client.query(
+      `INSERT INTO markets (event_id, title, rules, source, close_at, initial_price, last_price, taker_fee_rate, maker_fee_rate, position_limit, recurrence, sort, kind, max_loss_limit)
+       VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,'binary',$12) RETURNING id`,
+      [evId, title, rules, base.source, base.close_at, price, base.taker_fee_rate, base.maker_fee_rate, base.position_limit, base.recurrence, (base.sort || 0) + 1, base.max_loss_limit]);
+    await client.query('INSERT INTO price_history (market_id, price) VALUES ($1,$2)', [nm.rows[0].id, price]);
+    return nm.rows[0].id;
+  });
+  if (BOT_ENABLED) scheduleBot(id);
+  broadcast({ type: 'events' }); res.status(201).json({ ok: true, id });
+}));
 app.post('/api/admin/markets/:id/void', auth, adminOnly, wrap(async (req, res) => {
   const r = await tx(client => engine.voidMarket(client, int(req.params.id), String(req.body.reason || '').slice(0, 200)));
   broadcast({ type: 'events' }); res.json({ ok: true, ...r });
@@ -908,7 +947,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v3.5 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v3.6 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

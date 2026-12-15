@@ -11,7 +11,7 @@
 |---|---|
 | **Nome** | Palpita (nome provisório) |
 | **O que é** | Plataforma de mercados de previsão que reproduz a **lógica de negócio da Kalshi** (livro de ofertas, ordens, taxas, eventos, liquidação), com marca e visual próprios |
-| **Versão atual** | **3.5** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
+| **Versão atual** | **3.6** — regras de negócio completas da Kalshi (livro de ofertas, todos os tipos de ordem, taxas com arredondamento por ordem, limite por perda máxima, ciclo de vida do mercado, escalares, combos e rendimento), mais bônus diário, recuperação de senha, favoritos, busca e app instalável |
 | **Moeda** | Somente **Fichas virtuais**: não podem ser compradas nem trocadas por dinheiro ou prêmios |
 | **Dono** | dbdanielbaracho |
 | **Código** | https://github.com/dbdanielbaracho/palpita (**público** hoje; tornar privado é decisão do dono, nas configurações do repositório no GitHub) |
@@ -97,6 +97,10 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 - O preço do Sim indica o **valor esperado** pelo mercado: piso + preço × (teto − piso). É isso que aparece na tela e no gráfico.
 - A negociação é igual à dos outros mercados (livro, ordens, taxas, limites).
 
+### 2.7.2 Piso de liquidação e faixas sob demanda (v3.6, como na Kalshi)
+- **Piso de liquidação (`settlement_floor`)**, em mercados escalares: quando já se sabe que o valor final não fica abaixo de certo ponto, o admin sobe o piso. Quem tem Sim recebe na hora a diferença × seus contratos. Daí em diante o Sim custa preço − piso e recebe valor final − piso; o Não continua pagando o preço e recebendo 100 − valor final. Preço do Sim tem que ser maior que o piso e o do Não menor que 100 − piso. Ao subir, ordens de Sim no piso ou abaixo e de Não em 100 − piso ou acima são canceladas (motivo "piso de liquidação subiu"); as outras ordens de Sim devolvem a garantia que sobrou. O piso só sobe (a Kalshi raramente baixa; o Palpita não baixa). Tudo continua somando zero entre compradores e vendedores.
+- **Resultado ou faixa sob demanda:** o admin adiciona um novo resultado ou faixa a um evento de vários resultados que ainda está aberto (por exemplo, "Acima de 20" quando o valor passa das faixas existentes), com as mesmas taxas, limite e encerramento dos outros.
+
 ### 2.8 Limites, ciclo de vida e resolução
 - **Limite de posição = perda máxima** (definição do livro de regras da Kalshi): padrão de **25.000 Fichas** por pessoa e por mercado, configurável. Conta o custo das posições + as garantias de ordens abertas + a nova ordem. Na ordem a mercado, conta o custo real de cada execução no preço do maker (não 99¢ por contrato), e a parte coberta por posição não conta.
 - **Estados do mercado** (ciclo de vida da Kalshi): `aberto` → `encerrado` → `determinado` → (`contestado` → `corrigido`) → `liquidado`; ou `anulado`. **Só se determina depois de encerrar**: o admin encerra (ou o horário encerra) e só então define o resultado.
@@ -173,7 +177,7 @@ C = contratos; P = preço em Fichas (0,01 a 0,99); arredondamento para cima no c
 | Mercado **anulado** (devolve o dinheiro de todos) | **Feito na v3.4** |
 | **Grupos de ordens** (limite de contratos para um conjunto de ordens) | **Feito na v3.3** |
 | **Ordens em lote** (várias ordens em uma chamada da API) | **Feito na v3.2** (até 20 por chamada, cada uma com seu resultado) |
-| **Limites de liquidação** e mercados com faixas criadas sob demanda | Faixas são criadas pelo admin |
+| **Limites de liquidação** e mercados com faixas criadas sob demanda | **Feito na v3.6** (piso de liquidação em escalares; novo resultado ou faixa num evento aberto) |
 | Vários formadores cotando o mesmo combo (RFQ aberto) | Um formador automático |
 | **Pausa geral da bolsa** (manutenção) | **Feito na v3.2** (com horário previsto de volta) |
 | Frações de contrato e décimos de centavo | Contratos inteiros, 1¢ |
@@ -246,9 +250,10 @@ palpita/
 ### Banco de dados (criado/migrado automaticamente ao iniciar)
 | Tabela | Conteúdo |
 |---|---|
+| `markets.settlement_floor` | piso de liquidação (v8) |
 | `disputes` | contestações de resultado (v7); `markets` ganhou `determined_at` e `settle_after` |
 | `order_groups`, `order_group_fills` | grupos de ordens e as execuções dos últimos 15 segundos (v6) |
-| `meta` | versão do esquema (atual: 7); também guarda a pausa geral (`trading_paused`, `trading_resume_at`) |
+| `meta` | versão do esquema (atual: 8); também guarda a pausa geral (`trading_paused`, `trading_resume_at`) |
 | `users` | nome, e-mail, hash da senha, saldo (centavos), admin, robô |
 | `api_keys` | hash da chave, prefixo, último uso |
 | `events` | título, descrição, categoria, exclusivo |
@@ -288,6 +293,8 @@ palpita/
 | GET | `/api/stream` | tempo real (SSE) |
 | POST | `/api/admin/events` | (admin) criar evento |
 | POST | `/api/admin/markets/:id/close`, `/pause`, `/review`, `/settle`, `/void` | (admin) ciclo de vida; `/settle {outcome ou value, settlement_timer_seconds}` determina o resultado e abre o prazo; `/void {reason}` anula |
+| POST | `/api/admin/markets/:id/floor` | (admin) subir o piso de liquidação `{settlement_floor}` (escalar) |
+| POST | `/api/admin/events/:id/markets` | (admin) novo resultado ou faixa num evento aberto `{title, price, rules}` |
 | POST | `/api/admin/markets/:id/amend`, `/disputes/reject`, `/finalize` | (admin) corrigir o resultado, rejeitar contestação (o prazo recomeça), pagar agora |
 | GET | `/api/admin/disputes` | (admin) contestações abertas |
 | POST | `/api/markets/:id/disputes` | contestar o resultado `{reason}` (só quem tem posição, dentro do prazo) |
@@ -358,6 +365,9 @@ palpita/
 ---
 
 ## 7. Testes realizados
+
+### v3.6 (15/12/2026): 50 testes automáticos, todos passando
+Novos: piso de liquidação (crédito na hora, preços fora do piso recusados, garantia menor e devolvida, piso só sobe, pagamento final com valor − piso, soma zero) e resultado criado sob demanda (negocia na hora, nome repetido recusado, só admin).
 
 ### v3.5 (15/12/2026): 48 testes automáticos, todos passando
 Novos: resultado determinado não paga antes do prazo; só quem tem posição contesta, uma vez; com contestação aberta não paga; correção muda o resultado e aceita as contestações; rejeitar volta a determinado; evento exclusivo corrige o outro Sim. Teste manual: o agendador pagou sozinho um mercado com prazo de 1 segundo.
@@ -459,6 +469,7 @@ Concluído na v3.1: ~~liquidar só depois de encerrar~~, ~~revisão bloqueia neg
 | 15/12/2026 | **2.0** | **Lógica da Kalshi completa:** livro de ofertas entre usuários, ordens limitadas e a mercado, colateral total, netting, taxas taker/maker com a fórmula da Kalshi, eventos com vários resultados e faixas, eventos exclusivos, limite de posição, pausa, revisão, encerramento automático, mercados recorrentes, robô formador de mercado, tempo real, notificações, comentários, API com chaves, limite de tentativas de login e página "Como funciona". O banco foi migrado da v1 para a v2: as contas e posições da v1 foram apagadas, já que o site tinha acabado de ser publicado. |
 | 15/12/2026 | **2.1** | Contratos escalares com pagamento proporcional; bônus diário (sem contar como lucro); recuperação de senha (e-mail opcional via Resend + link gerado pelo admin); busca; favoritos; gráfico por período e de profundidade; Admin → Usuários; app instalável (PWA); correção do redirecionamento após login; migração v2→v3 sem perda de dados. |
 | 15/12/2026 | **3.0** | **Regras de negócio completas da Kalshi:** validade (até cancelar, imediata ou cancela, tudo ou nada), vencimento, só maker, só reduzir, custo máximo, id do cliente, proteção contra autonegociação, alterar e diminuir ordem, cancelar ao pausar, taxa arredondada por ordem, limite de posição por perda máxima, combos com cotação do formador e rendimento (APY) de 3,5% a.a. sobre saldo e posições. Migração v3→v4 sem perda de dados. |
+| 15/12/2026 | **3.6** | **Piso de liquidação e faixas sob demanda, como na Kalshi:** em escalares, o admin sobe o piso; quem tem Sim recebe a diferença na hora; Sim passa a custar preço − piso e receber valor − piso; ordens fora do novo piso são canceladas e as outras devolvem garantia. Carteira, ranking, rendimento e robô consideram o piso. Admin adiciona resultado ou faixa a evento aberto. Migração v7→v8 sem perda de dados. 50 testes. |
 | 15/12/2026 | **3.5** | **Determinado, contestação e correção, como na Kalshi:** o resultado definido pelo admin fica `determinado` com prazo de contestação (padrão 1 hora); quem tem posição contesta; o admin corrige (prazo recomeça) ou rejeita; ao fim do prazo o agendador paga. Botões no painel (pagar agora, corrigir, rejeitar), lista de contestações e formulário de contestação na página do mercado. Migração v6→v7 sem perda de dados. 48 testes. |
 | 15/12/2026 | **3.4** | **Mercado anulado, como na Kalshi (regra 2.8):** o admin anula um mercado; todas as ordens são canceladas, cada pessoa recebe de volta o custo das posições abertas e as taxas pagas nele, e combos com essa perna são desfeitos (cada lado recebe o que colocou). Aparece como "Anulado" no site e na carteira. 46 testes. |
 | 15/12/2026 | **3.3** | **Grupos de ordens, como na Kalshi:** limite de 1 a 1.000.000 contratos executados numa janela de 15 segundos; passou do limite, o grupo dispara, cancela todas as ordens abertas dele e recusa novas até ser reiniciado. Disparo manual, mudança de limite (abaixo do volume atual dispara) e exclusão. Ordem alterada continua no mesmo grupo. Migração v5→v6 sem perda de dados. 45 testes. |

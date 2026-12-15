@@ -51,8 +51,9 @@ async function refreshMarket(pool, marketId, id) {
       || { yes_qty: 0, no_qty: 0 };
     for (const { spread, size } of LEVELS) {
       const yesBid = fair - spread, noBid = 100 - fair - spread;
-      if (yesBid >= 1 && pos.yes_qty < MAX_POSITION) await engine.placeOrder(client, { userId: id, marketId, side: 'YES', price: yesBid, qty: size, type: 'limit' });
-      if (noBid >= 1 && pos.no_qty < MAX_POSITION) await engine.placeOrder(client, { userId: id, marketId, side: 'NO', price: noBid, qty: size, type: 'limit' });
+      const fl = m.kind === 'scalar' ? (m.settlement_floor || 0) : 0;
+      if (yesBid >= 1 && yesBid > fl && pos.yes_qty < MAX_POSITION) await engine.placeOrder(client, { userId: id, marketId, side: 'YES', price: yesBid, qty: size, type: 'limit' });
+      if (noBid >= 1 && noBid < 100 - fl && pos.no_qty < MAX_POSITION) await engine.placeOrder(client, { userId: id, marketId, side: 'NO', price: noBid, qty: size, type: 'limit' });
     }
     await client.query('COMMIT');
   } catch (e) {

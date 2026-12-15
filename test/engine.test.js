@@ -564,3 +564,40 @@ test('contestação rejeitada volta a determinado; correção para Sim em evento
   assert.equal((await A(`/markets/${a}`))._data.market.status, 'settled'); // a correção em cascata usa o mesmo prazo (0 = paga na hora)
   assert.equal(await bal(C) > 0, true);
 });
+
+test('piso de liquidação (escalar): Sim recebe a diferença na hora, paga preço − piso e recebe valor − piso', async () => {
+  const r = await A('/admin/events', 'POST', { title: 'Piso escalar v36?', category: 'Economia', close_at: new Date(Date.now() + 864e5).toISOString(),
+    kind: 'scalar', floor_value: 0, cap_value: 100, unit: '', initial_price: 50, taker_fee_rate: 0 });
+  const m = (await A(`/events/${r.id}`))._data.markets[0].id;
+  const b0 = await bal(B), c0 = await bal(C);
+  await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 50, qty: 10 });
+  assert.equal((await C('/orders', 'POST', { marketId: m, side: 'NO', action: 'BUY', type: 'market', qty: 10 })).filled, 10);
+  const f1 = await A(`/admin/markets/${m}/floor`, 'POST', { settlement_floor: 20 });
+  assert.equal(f1.credited, 200);
+  assert.equal(await bal(B), b0 - 500 + 200);
+  assert.equal((await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 20, qty: 1 })).status, 400);
+  assert.equal((await C('/orders', 'POST', { marketId: m, side: 'NO', action: 'BUY', type: 'limit', price: 80, qty: 1 })).status, 400);
+  await B('/orders', 'POST', { marketId: m, side: 'YES', action: 'BUY', type: 'limit', price: 30, qty: 5 });
+  assert.equal(await bal(B), b0 - 500 + 200 - 50); // garantia de (30 − 20) × 5
+  assert.equal((await A(`/admin/markets/${m}/floor`, 'POST', { settlement_floor: 15 })).status, 400); // só sobe
+  await A(`/admin/markets/${m}/floor`, 'POST', { settlement_floor: 25 });
+  assert.equal(await bal(B), b0 - 500 + 200 - 50 + 50 + 25); // +5 × 10 contratos e devolução de 5 × 5 da garantia
+  assert.equal((await A(`/markets/${m}`))._data.market.settlement_floor, 25);
+  assert.equal((await C('/orders', 'POST', { marketId: m, side: 'NO', action: 'BUY', type: 'market', qty: 5 })).filled, 5);
+  const s = await settle(m, { value: 60 });
+  assert.equal(s.yesPay, 60);
+  assert.equal(await bal(B), b0 + 250); // 15 Sim × (60 − 25)
+  assert.equal(await bal(C), c0 - 250); // 15 Não × 40; tudo soma zero
+});
+
+test('faixa ou resultado criado sob demanda em evento existente', async () => {
+  const r = await A('/admin/events', 'POST', { title: 'Faixas sob demanda v36?', category: 'Economia', close_at: new Date(Date.now() + 864e5).toISOString(),
+    outcomes: [{ title: 'Até 10', price: 50 }, { title: 'Acima de 10', price: 50 }], mutually_exclusive: true });
+  const n = await A(`/admin/events/${r.id}/markets`, 'POST', { title: 'Acima de 20', price: 10 });
+  assert.equal(n.ok, true);
+  const ms = (await A(`/events/${r.id}`))._data.markets;
+  assert.equal(ms.length, 3); assert.equal(ms.find(x => x.id === n.id).title, 'Acima de 20');
+  assert.ok((await B('/orders', 'POST', { marketId: n.id, side: 'YES', action: 'BUY', type: 'limit', price: 10, qty: 1 })).orderId);
+  assert.equal((await A(`/admin/events/${r.id}/markets`, 'POST', { title: 'acima de 20' })).status, 400);
+  assert.equal((await B(`/admin/events/${r.id}/markets`, 'POST', { title: 'Outra' })).status, 403);
+});

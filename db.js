@@ -10,7 +10,7 @@ if (!connectionString) { console.error('DATABASE_URL não definida.'); process.e
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -301,6 +301,10 @@ CREATE TABLE IF NOT EXISTS disputes (                     -- contestações de r
 CREATE INDEX IF NOT EXISTS disputes_market_idx ON disputes (market_id, status);
 `;
 
+const SCHEMA_V8 = `
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS settlement_floor INT NOT NULL DEFAULT 0;  -- piso de liquidação (escalar, como na Kalshi)
+`;
+
 async function createEvent(e) {
   const ev = await pool.query(
     'INSERT INTO events (title, description, category, mutually_exclusive) VALUES ($1,$2,$3,$4) RETURNING id',
@@ -343,6 +347,7 @@ async function init() {
   await pool.query(SCHEMA_V5);
   await pool.query(SCHEMA_V6);
   await pool.query(SCHEMA_V7);
+  await pool.query(SCHEMA_V8);
   if (current >= 2 && current < 3) {
     console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
     await createEvent(SCALAR_EXAMPLE);

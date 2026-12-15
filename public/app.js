@@ -32,7 +32,7 @@ function addLeg(leg) {
 }
 const TIF_LBL = { gtc: 'Até cancelar', ioc: 'Imediata ou cancela', fok: 'Tudo ou nada' };
 const REASON_LBL = { user: 'cancelada por você', expired: 'venceu', self_trade: 'autonegociação', ioc: 'resto cancelado (imediata)', fok: 'tudo ou nada',
-  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração', bot_refresh: 'renovação do formador', exchange_paused: 'pausa geral', order_group: 'limite do grupo de ordens', market_voided: 'mercado anulado' };
+  paused: 'mercado pausado', market_closed: 'mercado encerrado', amended: 'alterada', insufficient_funds: 'saldo insuficiente', admin: 'administração', bot_refresh: 'renovação do formador', exchange_paused: 'pausa geral', order_group: 'limite do grupo de ordens', market_voided: 'mercado anulado', floor_raised: 'piso de liquidação subiu' };
 
 async function toggleWatch(eventId, on) {
   if (!me) { location.hash = '#/entrar'; return; }
@@ -319,6 +319,7 @@ async function pageMarket(id, params) {
     $('#rules').innerHTML = `<div class="rules">${esc(m.rules)}</div>
       <div class="kv"><span>Fonte oficial</span><b>${esc(m.source) || '—'}</b></div>
       <div class="kv"><span>Encerramento</span><b>${new Date(m.close_at).toLocaleString('pt-BR')}</b></div>
+      ${m.settlement_floor ? `<div class="kv"><span>Piso de liquidação</span><b>${m.settlement_floor}¢ já garantidos e pagos a quem tinha Sim. Agora o Sim custa preço − ${m.settlement_floor}¢ e recebe o valor final − ${m.settlement_floor}¢.</b></div>` : ''}
       <div class="kv"><span>Pagamento</span><b>${isScalar(m) ? `Proporcional: Sim recebe de 0¢ (${fmtVal(m, m.floor_value)}) a 100¢ (${fmtVal(m, m.cap_value)}); Não recebe o restante` : '100¢ (1 Ficha) por contrato vencedor'}</b></div>
       <div class="kv"><span>Taxa taker / maker</span><b>${nf(m.taker_fee_rate * 100, 2)}% / ${nf(m.maker_fee_rate * 100, 2)}% × C × P × (1−P)</b></div>
       <div class="kv"><span>Limite de posição</span><b>perda máxima de ${F(m.max_loss_limit)} Fichas por pessoa</b></div>
@@ -769,6 +770,8 @@ async function pageAdmin() {
             ${m.status === 'open' ? `<button class="btn btn-ghost" data-act="close" data-id="${m.id}">Encerrar</button>
               <button class="btn btn-ghost" data-act="pause" data-v="${m.paused ? 0 : 1}" data-id="${m.id}">${m.paused ? 'Retomar' : 'Pausar'}</button>` : ''}
             <button class="btn btn-ghost" data-act="review" data-v="${m.under_review ? 0 : 1}" data-id="${m.id}">${m.under_review ? 'Tirar de revisão' : 'Em revisão'}</button>
+            ${isScalar(m) ? `<button class="btn btn-ghost" data-act="floor" data-id="${m.id}" data-cur="${m.settlement_floor || 0}">Subir piso (${m.settlement_floor || 0}¢)</button>`
+              : m.status === 'open' && m.id === e.markets[e.markets.length - 1].id ? `<button class="btn btn-ghost" data-act="strike" data-ev="${e.id}" data-id="${m.id}">+ Resultado/faixa</button>` : ''}
             ${m.status !== 'closed' ? '' : isScalar(m) ? `<input class="sv" type="number" step="any" placeholder="Valor apurado${m.unit ? ' (' + esc(m.unit.trim()) + ')' : ''}" data-sv="${m.id}">
               <button class="btn btn-primary" data-act="settle" data-scalar="1" data-id="${m.id}">Liquidar</button>`
             : `<button class="btn btn-yes" data-act="settle" data-out="YES" data-id="${m.id}">Liquidar Sim</button>
@@ -836,6 +839,18 @@ async function pageAdmin() {
         }
         try {
           if (act === 'close') await api(`/admin/markets/${id}/close`, { method: 'POST' });
+          if (act === 'floor') {
+            const v = prompt(`Novo piso de liquidação em centavos (maior que ${b.dataset.cur}¢). Quem tem Sim recebe a diferença na hora.`);
+            if (!v) return;
+            const r = await api(`/admin/markets/${id}/floor`, { method: 'POST', body: { settlement_floor: +v } });
+            toast(`Piso agora em ${r.settlement_floor}¢. ${F(r.credited)} Fichas pagas a quem tem Sim; ${r.cancelled} ordem(ns) cancelada(s).`);
+          }
+          if (act === 'strike') {
+            const title = prompt('Nome do novo resultado ou faixa (ex.: Acima de 20):'); if (!title) return;
+            const price = prompt('Preço inicial do Sim (1 a 99¢):', '10'); if (!price) return;
+            await api(`/admin/events/${b.dataset.ev}/markets`, { method: 'POST', body: { title, price: +price } });
+            toast('Novo resultado criado.');
+          }
           const timer = Math.round(Math.max(0, Number($('#stimer')?.value ?? 60)) * 60);
           if (act === 'finalize') { const r = await api(`/admin/markets/${id}/finalize`, { method: 'POST' }); toast(`Pago. ${r.winners} pessoa(s) receberam ${F(r.paid)} Fichas.`); }
           if (act === 'reject') { await api(`/admin/markets/${id}/disputes/reject`, { method: 'POST', body: { settlement_timer_seconds: timer } }); toast('Contestação rejeitada. O prazo recomeçou.'); }
