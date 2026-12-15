@@ -10,7 +10,7 @@ if (!connectionString) { console.error('DATABASE_URL não definida.'); process.e
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -305,6 +305,19 @@ const SCHEMA_V8 = `
 ALTER TABLE markets ADD COLUMN IF NOT EXISTS settlement_floor INT NOT NULL DEFAULT 0;  -- piso de liquidação (escalar, como na Kalshi)
 `;
 
+// v10: entrar com Google e confirmação de e-mail por código, como na Kalshi. Só acrescenta.
+// Contas que já existiam ficam como "e-mail confirmado" (DEFAULT TRUE); as novas por e-mail começam não confirmadas.
+const SCHEMA_V10 = `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_code_hash TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_code_expires TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_code_attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_code_sent_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
+`;
+
 // v9: pedidos de cotação (RFQ) abertos a vários formadores, como na Kalshi.
 const SCHEMA_V9 = `
 CREATE TABLE IF NOT EXISTS rfqs (
@@ -379,6 +392,7 @@ async function init() {
   await pool.query(SCHEMA_V7);
   await pool.query(SCHEMA_V8);
   await pool.query(SCHEMA_V9);
+  await pool.query(SCHEMA_V10);
   if (current >= 2 && current < 3) {
     console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
     await createEvent(SCALAR_EXAMPLE);

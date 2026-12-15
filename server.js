@@ -79,13 +79,17 @@ async function currentUser(req) {
     try { uid = jwt.verify(req.cookies.session, JWT_SECRET).uid; } catch { uid = null; }
   }
   if (!uid) return null;
-  const { rows } = await pool.query('SELECT id, name, email, balance, is_admin, is_bot FROM users WHERE id=$1', [uid]);
+  const { rows } = await pool.query('SELECT id, name, email, balance, is_admin, is_bot, email_verified, google_sub, avatar_url, password_hash FROM users WHERE id=$1', [uid]);
   const u = rows[0];
   return u && !u.is_bot ? u : null;
 }
+// Como na Kalshi: quem se cadastra por e-mail precisa confirmar o código antes de negociar.
+const UNVERIFIED_ALLOWED = ['/api/email/', '/api/logout', '/api/notifications/read', '/api/watchlist/'];
 const auth = wrap(async (req, res, next) => {
   req.user = await currentUser(req);
   if (!req.user) throw new HttpError(401, 'Faça login para continuar.');
+  if (!req.user.email_verified && req.method !== 'GET' && !UNVERIFIED_ALLOWED.some(p => req.path.startsWith(p)))
+    throw new HttpError(403, 'Confirme seu e-mail para continuar. Enviamos um código de 6 dígitos para a sua caixa de entrada.');
   next();
 });
 const adminOnly = (req, res, next) => req.user?.is_admin ? next() : next(new HttpError(403, 'Apenas administradores.'));
@@ -109,13 +113,20 @@ app.post('/api/register', wrap(async (req, res) => {
   if (password.length < 6) throw new HttpError(400, 'A senha precisa ter pelo menos 6 caracteres.');
   const hash = await bcrypt.hash(password, 10);
   try {
+    // Sem e-mail configurado não há como mandar o código: a conta já nasce confirmada.
+    const needsCode = MAIL_ON();
     const { rows } = await pool.query(
-      'INSERT INTO users (name, email, password_hash, balance, is_admin) VALUES ($1,$2,$3,$4,$5) RETURNING id',
-      [name, email, hash, START_BALANCE, ADMIN_EMAILS.includes(email)]);
+      'INSERT INTO users (name, email, password_hash, balance, is_admin, email_verified) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
+      [name, email, hash, START_BALANCE, ADMIN_EMAILS.includes(email), !needsCode]);
     await pool.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)',
       [rows[0].id, 'Bem-vindo ao Palpita! Você recebeu 1.000 Fichas para começar.', '#/']);
     setSession(res, rows[0]);
-    res.json({ ok: true });
+    const out = { ok: true, verify: needsCode };
+    if (needsCode) {
+      const r = await sendVerifyCode({ id: rows[0].id, email, name });
+      if (process.env.NODE_ENV === 'test') out.devCode = r.code; // só nos testes automáticos
+    }
+    res.json(out);
   } catch (e) {
     if (e.code === '23505') throw new HttpError(409, 'Este e-mail já está cadastrado.');
     throw e;
@@ -127,6 +138,8 @@ app.post('/api/login', wrap(async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   const { rows } = await pool.query('SELECT * FROM users WHERE email=$1 AND is_bot=FALSE', [email]);
   const u = rows[0];
+  if (u && u.password_hash.startsWith('google:'))
+    throw new HttpError(401, 'Esta conta entra pelo Google. Clique em "Continuar com Google" (ou use "Esqueci minha senha" para criar uma senha).');
   if (!u || !(await bcrypt.compare(String(req.body.password || ''), u.password_hash))) throw new HttpError(401, 'E-mail ou senha incorretos.');
   if (ADMIN_EMAILS.includes(email) && !u.is_admin) await pool.query('UPDATE users SET is_admin=TRUE WHERE id=$1', [u.id]);
   setSession(res, u);
@@ -135,6 +148,84 @@ app.post('/api/login', wrap(async (req, res) => {
 
 app.post('/api/logout', (req, res) => { res.clearCookie('session'); res.json({ ok: true }); });
 
+// ---------- confirmação de e-mail por código ----------
+app.post('/api/email/verify', auth, wrap(async (req, res) => {
+  const u = (await pool.query('SELECT * FROM users WHERE id=$1', [req.user.id])).rows[0];
+  if (u.email_verified) return res.json({ ok: true, already: true });
+  const code = String(req.body.code || '').replace(/\D/g, '');
+  if (!u.email_code_hash || new Date(u.email_code_expires) <= new Date()) throw new HttpError(400, 'O código venceu. Peça um novo.');
+  if (u.email_code_attempts >= 5) throw new HttpError(429, 'Muitas tentativas erradas. Peça um novo código.');
+  if (codeHash(u.id, code) !== u.email_code_hash) {
+    await pool.query('UPDATE users SET email_code_attempts=email_code_attempts+1 WHERE id=$1', [u.id]);
+    throw new HttpError(400, 'Código incorreto. Confira o e-mail e tente de novo.');
+  }
+  await pool.query('UPDATE users SET email_verified=TRUE, email_code_hash=NULL, email_code_expires=NULL WHERE id=$1', [u.id]);
+  res.json({ ok: true });
+}));
+app.post('/api/email/resend', auth, wrap(async (req, res) => {
+  const u = (await pool.query('SELECT * FROM users WHERE id=$1', [req.user.id])).rows[0];
+  if (u.email_verified) return res.json({ ok: true, already: true });
+  if (u.email_code_sent_at && Date.now() - new Date(u.email_code_sent_at).getTime() < 60000)
+    throw new HttpError(429, 'Aguarde 1 minuto para pedir outro código.');
+  const r = await sendVerifyCode(u);
+  const out = { ok: true, sent: r.sent };
+  if (process.env.NODE_ENV === 'test') out.devCode = r.code;
+  res.json(out);
+}));
+
+// ---------- entrar com Google (OpenID Connect, fluxo pelo servidor) ----------
+const GOOGLE_ID = process.env.GOOGLE_CLIENT_ID || '', GOOGLE_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
+const googleRedirect = req => `${baseUrl(req)}/api/auth/google/callback`;
+app.get('/api/auth/providers', (req, res) => res.json({ google: !!(GOOGLE_ID && GOOGLE_SECRET), email_code: MAIL_ON() }));
+app.get('/api/auth/google', (req, res) => {
+  if (!GOOGLE_ID || !GOOGLE_SECRET) return res.redirect('/#/entrar?erro=google_off');
+  const state = crypto.randomBytes(16).toString('hex');
+  res.cookie('g_state', state, { httpOnly: true, sameSite: 'lax', secure: IS_PROD, maxAge: 10 * 60 * 1000 });
+  const back = typeof req.query.voltar === 'string' && req.query.voltar.startsWith('#/') ? req.query.voltar.slice(0, 200) : '#/';
+  res.cookie('g_back', back, { httpOnly: true, sameSite: 'lax', secure: IS_PROD, maxAge: 10 * 60 * 1000 });
+  const q = new URLSearchParams({ client_id: GOOGLE_ID, redirect_uri: googleRedirect(req), response_type: 'code',
+    scope: 'openid email profile', state, prompt: 'select_account' });
+  res.redirect('https://accounts.google.com/o/oauth2/v2/auth?' + q);
+});
+app.get('/api/auth/google/callback', wrap(async (req, res) => {
+  const fail = why => { res.clearCookie('g_state'); return res.redirect('/#/entrar?erro=' + why); };
+  if (!GOOGLE_ID || !GOOGLE_SECRET) return fail('google_off');
+  if (req.query.error) return fail('google_cancelado');
+  if (!req.query.state || req.query.state !== req.cookies.g_state) return fail('google_estado');
+  // Troca o código direto com o Google (canal HTTPS + segredo do cliente), como manda a documentação do Google.
+  const tr = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ code: String(req.query.code || ''), client_id: GOOGLE_ID, client_secret: GOOGLE_SECRET,
+      redirect_uri: googleRedirect(req), grant_type: 'authorization_code' }),
+  });
+  if (!tr.ok) { console.error('Google token:', tr.status, await tr.text().catch(() => '')); return fail('google_falhou'); }
+  const claims = jwt.decode((await tr.json()).id_token) || {};
+  const okIss = ['accounts.google.com', 'https://accounts.google.com'].includes(claims.iss);
+  if (!okIss || claims.aud !== GOOGLE_ID || !claims.sub || Number(claims.exp) * 1000 < Date.now()) return fail('google_falhou');
+  if (!claims.email || !(claims.email_verified === true || claims.email_verified === 'true')) return fail('google_email');
+  const email = String(claims.email).toLowerCase(), name = String(claims.name || email.split('@')[0]).slice(0, 60);
+  let u = (await pool.query('SELECT * FROM users WHERE google_sub=$1 AND is_bot=FALSE', [claims.sub])).rows[0];
+  if (!u) {
+    u = (await pool.query('SELECT * FROM users WHERE email=$1 AND is_bot=FALSE', [email])).rows[0];
+    if (u) {
+      // Conta que já existia com esse e-mail: liga ao Google e marca o e-mail como confirmado (o Google já confirmou)
+      await pool.query('UPDATE users SET google_sub=$2, email_verified=TRUE, avatar_url=COALESCE(avatar_url,$3) WHERE id=$1', [u.id, claims.sub, claims.picture || null]);
+    } else {
+      u = (await pool.query(
+        `INSERT INTO users (name, email, password_hash, balance, is_admin, email_verified, google_sub, avatar_url)
+         VALUES ($1,$2,$3,$4,$5,TRUE,$6,$7) RETURNING *`,
+        [name, email, 'google:' + crypto.randomBytes(16).toString('hex'), START_BALANCE, ADMIN_EMAILS.includes(email), claims.sub, claims.picture || null])).rows[0];
+      await pool.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)',
+        [u.id, 'Bem-vindo ao Palpita! Você recebeu 1.000 Fichas para começar.', '#/']);
+    }
+  }
+  if (ADMIN_EMAILS.includes(email) && !u.is_admin) await pool.query('UPDATE users SET is_admin=TRUE WHERE id=$1', [u.id]);
+  setSession(res, u);
+  const back = typeof req.cookies.g_back === 'string' && req.cookies.g_back.startsWith('#/') ? req.cookies.g_back : '#/';
+  res.clearCookie('g_state'); res.clearCookie('g_back');
+  res.redirect('/' + back);
+}));
+
 app.get('/api/me', wrap(async (req, res) => {
   const u = await currentUser(req);
   const exchange = await engine.exchangeStatus(pool);
@@ -142,7 +233,8 @@ app.get('/api/me', wrap(async (req, res) => {
   const n = await pool.query('SELECT COUNT(*)::int AS n FROM notifications WHERE user_id=$1 AND read=FALSE', [u.id]);
   const r = await pool.query(`SELECT COALESCE(SUM(reserved),0)::bigint AS r FROM orders WHERE user_id=$1 AND status='open'`, [u.id]);
   const bonus = (await pool.query(`SELECT (last_bonus_on IS NULL OR last_bonus_on < (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) AS ok FROM users WHERE id=$1`, [u.id])).rows[0].ok;
-  res.json({ user: { id: u.id, name: u.name, email: u.email, balance: u.balance, reserved: r.rows[0].r, is_admin: u.is_admin, unread: n.rows[0].n, bonus_available: bonus }, exchange });
+  res.json({ user: { id: u.id, name: u.name, email: u.email, balance: u.balance, reserved: r.rows[0].r, is_admin: u.is_admin, unread: n.rows[0].n, bonus_available: bonus,
+    email_verified: u.email_verified, google: !!u.google_sub, avatar_url: u.avatar_url, has_password: !u.password_hash.startsWith('google:') }, exchange });
 }));
 
 // ---------- bônus diário ----------
@@ -172,6 +264,30 @@ async function createResetLink(req, userId) {
   await pool.query(`INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES ($1,$2, NOW() + INTERVAL '1 hour')`, [hashKey(token), userId]);
   return `${baseUrl(req)}/#/redefinir?token=${token}`;
 }
+const MAIL_ON = () => !!(process.env.RESEND_API_KEY && process.env.MAIL_FROM);
+async function sendMail(to, subject, html) {
+  if (!MAIL_ON()) return false;
+  const r = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', 'User-Agent': 'palpita/3.8' },
+    body: JSON.stringify({ from: process.env.MAIL_FROM, to: [to], subject, html }),
+  });
+  if (!r.ok) console.error('Resend:', r.status, await r.text().catch(() => ''));
+  return r.ok;
+}
+const codeHash = (userId, code) => hashKey(`${userId}:${code}:${JWT_SECRET}`);
+// Gera e envia o código de confirmação (6 dígitos, vale 15 minutos, no máximo 5 tentativas)
+async function sendVerifyCode(user) {
+  const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  await pool.query(`UPDATE users SET email_code_hash=$2, email_code_expires=NOW() + INTERVAL '15 minutes', email_code_attempts=0,
+    email_code_sent_at=NOW() WHERE id=$1`, [user.id, codeHash(user.id, code)]);
+  const sent = await sendMail(user.email, `Palpita — seu código: ${code}`,
+    `<p>Olá, ${String(user.name).replace(/[<>&]/g, '')}!</p><p>Seu código de confirmação do Palpita é:</p>
+     <p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>Ele vale por 15 minutos. Se não foi você, ignore este e-mail.</p>`)
+    .catch(e => { console.error('E-mail:', e.message); return false; });
+  return { sent, code };
+}
+
 async function sendResetEmail(to, link) {
   // Envio opcional pelo Resend (https://resend.com). Sem RESEND_API_KEY, o admin gera o link no painel.
   if (!process.env.RESEND_API_KEY || !process.env.MAIL_FROM) return false;
@@ -190,7 +306,7 @@ app.post('/api/password/forgot', wrap(async (req, res) => {
   const u = (await pool.query('SELECT id FROM users WHERE email=$1 AND is_bot=FALSE', [email])).rows[0];
   if (u) { const link = await createResetLink(req, u.id); await sendResetEmail(email, link).catch(e => console.error('E-mail:', e.message)); }
   // Resposta sempre igual, para não revelar quais e-mails existem
-  res.json({ ok: true, email_enabled: !!(process.env.RESEND_API_KEY && process.env.MAIL_FROM) });
+  res.json({ ok: true, email_enabled: MAIL_ON() });
 }));
 app.post('/api/password/reset', wrap(async (req, res) => {
   rateLimit(req);
@@ -201,7 +317,7 @@ app.post('/api/password/reset', wrap(async (req, res) => {
     const t = (await client.query(`SELECT * FROM password_resets WHERE token_hash=$1 AND used=FALSE AND expires_at > NOW() FOR UPDATE`, [hashKey(token)])).rows[0];
     if (!t) throw new HttpError(400, 'Link inválido ou expirado. Peça um novo.');
     await client.query('UPDATE password_resets SET used=TRUE WHERE token_hash=$1', [t.token_hash]);
-    await client.query('UPDATE users SET password_hash=$2 WHERE id=$1', [t.user_id, hash]);
+    await client.query('UPDATE users SET password_hash=$2, email_verified=TRUE WHERE id=$1', [t.user_id, hash]); // o link veio por e-mail: confirma o e-mail
     return t.user_id;
   });
   setSession(res, { id: r });
@@ -1120,7 +1236,7 @@ async function scheduler() {
 }
 
 init().then(async () => {
-  app.listen(PORT, () => console.log(`Palpita v3.7 rodando na porta ${PORT}`));
+  app.listen(PORT, () => console.log(`Palpita v3.8 rodando na porta ${PORT}`));
   setInterval(scheduler, 30000); scheduler();
   if (BOT_ENABLED) {
     await bot.refreshAll(pool);

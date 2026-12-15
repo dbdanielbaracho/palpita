@@ -73,7 +73,17 @@ async function refreshMe() {
   $('#balance').textContent = me ? `${F(me.balance)} Fichas` : '';
   const b = $('#bellCount'); if (b) { b.textContent = me?.unread || ''; b.hidden = !me?.unread; }
   const bonus = $('#bonusBtn'); if (bonus) bonus.hidden = !me?.bonus_available;
+  let vb = $('#verifyBanner');
+  if (!vb) { vb = document.createElement('a'); vb.id = 'verifyBanner'; vb.className = 'xbanner vbanner'; vb.href = '#/verificar'; document.body.prepend(vb); }
+  vb.hidden = !(me && me.email_verified === false);
+  vb.textContent = 'Confirme seu e-mail para começar a negociar: digite o código de 6 dígitos que enviamos. Clique aqui.';
 }
+let providers = null;
+async function getProviders() { if (!providers) { try { providers = await api('/auth/providers'); } catch { providers = {}; } } return providers; }
+const GOOGLE_ERR = { google_off: 'O login com Google ainda não está ativo.', google_cancelado: 'Login com Google cancelado.',
+  google_estado: 'A sessão de login expirou. Tente de novo.', google_falhou: 'Não foi possível entrar com o Google. Tente de novo.',
+  google_email: 'Sua conta Google não tem e-mail confirmado.' };
+const GOOGLE_SVG = '<svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>';
 $('#bonusBtn').onclick = async () => {
   try { const r = await api('/bonus', { method: 'POST' }); toast(`Bônus diário: +${F(r.amount)} Fichas!`); await refreshMe(); current?.refresh?.(); }
   catch (e) { toast(e.message); refreshMe(); }
@@ -596,14 +606,20 @@ async function pageNotifications() {
     <div>${esc(n.text)}</div><div class="small muted">${fmtDT(n.created_at)}</div></a>`).join('') : '<div class="empty">Nenhuma notificação.</div>'}</div>`;
 }
 
-function pageAuth() {
+async function pageAuth(params) {
   if (me) { location.hash = '#/'; return; }
   current = { kind: 'auth' };
-  let mode = 'login';
+  let mode = params?.get('modo') === 'criar' ? 'register' : 'login';
+  const prov = await getProviders();
+  const gErr = GOOGLE_ERR[params?.get('erro')] || '';
   function render() {
     const reg = mode === 'register';
+    const back = encodeURIComponent(returnTo && returnTo !== '#/entrar' ? returnTo : '#/');
     app.innerHTML = `<div class="card auth-box"><h2>${reg ? 'Criar conta' : 'Entrar'}</h2>
       <p class="sub">${reg ? 'Ganhe 1.000 Fichas para começar.' : 'Bem-vindo de volta!'}</p>
+      ${prov.google ? `<a class="btn btn-google btn-block" href="/api/auth/google?voltar=${back}">${GOOGLE_SVG}<span>Continuar com Google</span></a>
+        <div class="or"><span>ou com e-mail</span></div>` : ''}
+      ${gErr ? `<div class="err">${esc(gErr)}</div>` : ''}
       <form id="authForm">
         ${reg ? '<label for="name">Nome</label><input id="name" required autocomplete="name">' : ''}
         <label for="email">E-mail</label><input id="email" type="email" required autocomplete="email">
@@ -616,12 +632,34 @@ function pageAuth() {
       e.preventDefault();
       const body = { email: $('#email').value, password: $('#password').value };
       if (reg) body.name = $('#name').value;
-      try { await api(reg ? '/register' : '/login', { method: 'POST', body }); await refreshMe();
+      try { const r = await api(reg ? '/register' : '/login', { method: 'POST', body }); await refreshMe();
+        if (r.verify) { toast('Conta criada! Enviamos um código para o seu e-mail.'); location.hash = '#/verificar'; return; }
         toast(reg ? 'Conta criada! Você ganhou 1.000 Fichas.' : 'Bem-vindo!'); location.hash = returnTo || '#/'; }
       catch (err) { $('#authErr').textContent = err.message; }
     };
   }
   render();
+}
+
+function pageVerify() {
+  current = { kind: 'auth' };
+  if (!me) { location.hash = '#/entrar'; return; }
+  if (me.email_verified) { location.hash = '#/'; return; }
+  app.innerHTML = `<div class="card auth-box"><h2>Confirme seu e-mail</h2>
+    <p class="sub">Enviamos um código de 6 dígitos para <b>${esc(me.email)}</b>. Confira também o spam. O código vale 15 minutos.</p>
+    <form id="vForm"><label for="vcode">Código</label>
+      <input id="vcode" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" class="codein" required>
+      <button class="btn btn-primary btn-block" style="margin-top:16px">Confirmar</button><div class="err" id="vErr"></div></form>
+    <div class="switch"><a id="resend">Reenviar código</a> · <a id="vout">Usar outra conta</a></div></div>`;
+  $('#vcode').focus();
+  $('#vForm').onsubmit = async e => {
+    e.preventDefault();
+    try { await api('/email/verify', { method: 'POST', body: { code: $('#vcode').value } }); await refreshMe();
+      toast('E-mail confirmado! Você já pode negociar.'); location.hash = returnTo && returnTo !== '#/verificar' ? returnTo : '#/'; }
+    catch (err) { $('#vErr').textContent = err.message; }
+  };
+  $('#resend').onclick = async () => { try { await api('/email/resend', { method: 'POST' }); toast('Código reenviado.'); } catch (err) { $('#vErr').textContent = err.message; } };
+  $('#vout').onclick = async () => { await api('/logout', { method: 'POST' }); await refreshMe(); location.hash = '#/entrar'; };
 }
 
 async function pageQuoteRfqs() {
@@ -993,7 +1031,7 @@ GET    /api/stream                       eventos em tempo real (SSE)</pre>
 let returnTo = null; // página para voltar depois do login
 async function route() {
   const hash = location.hash.slice(1) || '/';
-  if (!/^\/(entrar|esqueci|redefinir)/.test(hash)) returnTo = '#' + hash;
+  if (!/^\/(entrar|esqueci|redefinir|verificar)/.test(hash)) returnTo = '#' + hash;
   const [path, query] = hash.split('?');
   const params = new URLSearchParams(query || '');
   current = null; if (chart) { chart.destroy(); chart = null; } if (depthChart) { depthChart.destroy(); depthChart = null; }
@@ -1008,7 +1046,8 @@ async function route() {
     else if (path === '/ranking') await pageRanking();
     else if (path === '/notificacoes') await pageNotifications();
     else if (path === '/como-funciona') pageHelp();
-    else if (path === '/entrar') pageAuth();
+    else if (path === '/entrar') await pageAuth(params);
+    else if (path === '/verificar') pageVerify();
     else if (path === '/esqueci') pageForgot();
     else if (path === '/combo') pageCombo();
     else if (path === '/cotar') await pageQuoteRfqs();
