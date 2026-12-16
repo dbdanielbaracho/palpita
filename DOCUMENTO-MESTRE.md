@@ -318,7 +318,7 @@ Valores que antes estavam fixos no código agora ficam na tabela `settings` e mu
 | Tempo real | Server-Sent Events (`/api/stream`) |
 | Frontend | HTML + CSS + JavaScript puro (SPA com rotas `#/`), sem etapa de build |
 | Gráficos | Chart.js servido pelo próprio servidor (`/vendor/chart.js`) |
-| Testes | `test/engine.test.js` (52, motor), `test/auth.test.js` (6, login e códigos), `test/fees.test.js` (12, séries, taxas agendadas e parâmetros; servidor com `SCHEDULER_MS=1000`) |
+| Testes | `test/engine.test.js` (52, motor), `test/auth.test.js` (6, login e códigos), `test/fees.test.js` (12, séries, taxas agendadas e parâmetros; servidor com `SCHEDULER_MS=1000`) | · `test/e2e/run_qa.py` (45 passos de ponta a ponta no navegador, com 5 contas e apostas pela tela)
 
 ### Estrutura de arquivos
 ```
