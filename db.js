@@ -11,7 +11,7 @@ if (!connectionString) { console.error('DATABASE_URL não definida.'); process.e
 
 const pool = new Pool({ connectionString, ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false });
 
-const SCHEMA_VERSION = 13;
+const SCHEMA_VERSION = 14;
 const START_BALANCE = 100000; // 1.000 Fichas
 const BOT_EMAIL = 'formador@palpita.local';
 
@@ -371,6 +371,65 @@ CREATE TABLE IF NOT EXISTS settings_changes (
 ALTER TABLE users ADD COLUMN IF NOT EXISTS start_balance BIGINT NOT NULL DEFAULT ${START_BALANCE};
 `;
 
+// v4.5: o que vale a pena da Kalshi — formadores designados, prêmio por ordens no livro (pago só com a receita),
+// indicação ligada aos convites e chaves de API no formato da Kalshi (RSA-PSS / Ed25519).
+const SCHEMA_V14 = `
+CREATE TABLE IF NOT EXISTS market_makers (
+  user_id INT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  fee_discount DOUBLE PRECISION NOT NULL DEFAULT 0.5,     -- fração da taxa perdoada (0,5 = metade)
+  max_spread DOUBLE PRECISION NOT NULL DEFAULT 6,         -- distância máxima entre compra e venda (¢)
+  min_qty DOUBLE PRECISION NOT NULL DEFAULT 10,           -- contratos mínimos em cada lado
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS mm_compliance (
+  day DATE NOT NULL,
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  snapshots INT NOT NULL DEFAULT 0,          -- fotos do livro no dia
+  quoted INT NOT NULL DEFAULT 0,             -- fotos em que cumpriu em pelo menos 1 mercado
+  market_quotes INT NOT NULL DEFAULT 0,      -- soma de mercados cumpridos em todas as fotos
+  PRIMARY KEY (day, user_id)
+);
+CREATE TABLE IF NOT EXISTS lip_scores (
+  day DATE NOT NULL,
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  score DOUBLE PRECISION NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, user_id)
+);
+CREATE TABLE IF NOT EXISTS lip_days (
+  day DATE PRIMARY KEY,
+  snapshots INT NOT NULL DEFAULT 0,
+  paid BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE TABLE IF NOT EXISTS incentive_payouts (
+  id SERIAL PRIMARY KEY,
+  day DATE NOT NULL,
+  kind TEXT NOT NULL,                        -- liquidity | referral
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  amount BIGINT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (day, kind, user_id)
+);
+CREATE TABLE IF NOT EXISTS invites (
+  email TEXT PRIMARY KEY,
+  inviter_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by INT REFERENCES users(id);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+CREATE TABLE IF NOT EXISTS kalshi_keys (
+  id UUID PRIMARY KEY,
+  user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  public_key TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'rsa',
+  name TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_used_at TIMESTAMPTZ
+);
+`;
+
 // v9: pedidos de cotação (RFQ) abertos a vários formadores, como na Kalshi.
 const SCHEMA_V9 = `
 CREATE TABLE IF NOT EXISTS rfqs (
@@ -516,6 +575,7 @@ async function init() {
   await pool.query(SCHEMA_V11);
   await pool.query(SCHEMA_V12);
   await migrateV13(current);
+  await pool.query(SCHEMA_V14);
   if (current >= 2 && current < 3) {
     console.log('Migrando banco da versão 2 para a 3 (sem apagar dados)...');
     await createEvent(SCALAR_EXAMPLE);

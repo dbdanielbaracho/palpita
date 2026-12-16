@@ -6,7 +6,8 @@ const envNum = (name, def) => {
   return process.env[name] !== undefined && process.env[name] !== '' && Number.isFinite(v) ? v : def;
 };
 
-// unit: 'fichas' = guardado em centavos e mostrado em Fichas; 'pct' = fração (0,035) mostrada como %; 'seg' = segundos; 'bool' = 0 desligado / 1 ligado
+// unit: 'fichas' = guardado em centavos e mostrado em Fichas; 'pct' = fração (0,035) mostrada como %; 'seg' = segundos; 'bool' = 0 desligado / 1 ligado;
+// 'cent' = centavos de preço (¢); 'dias'; 'n' = número
 const DEFS = {
   start_balance:           { label: 'Fichas ao criar a conta', unit: 'fichas', def: 100000, min: 0, max: 100000000 },
   daily_bonus:             { label: 'Bônus diário', unit: 'fichas', def: 5000, min: 0, max: 10000000 },
@@ -16,6 +17,17 @@ const DEFS = {
   combo_bot_enabled:       { label: 'Formador automático de combos ligado', unit: 'bool', def: 0, min: 0, max: 1,
     help: 'Desligado (padrão): combos só com cotação de outras pessoas ("Pedir cotação"). Ligado: a plataforma cota e fica com o outro lado do combo, e pode perder.' },
   bot_loss_cap_pct:        { label: 'Perda máxima do robô e do formador de combos (% da receita de taxas)', unit: 'pct', def: 0, min: 0, max: 1 },
+  // v4.5: prêmios pagos SÓ com a receita de taxas, sempre dentro do teto abaixo (a Palpita nunca paga do bolso)
+  incentive_cap_pct:       { label: 'Teto dos prêmios (liquidez + indicação), em % da receita de taxas', unit: 'pct', def: 0.3, min: 0, max: 0.9 },
+  lip_enabled:             { label: 'Prêmio por ordens no livro ligado', unit: 'bool', def: 0, min: 0, max: 1,
+    help: 'Desligado (padrão). Ligado: quem deixa ordens perto do melhor preço, nos mercados com ofertas dos dois lados, divide por dia uma parte da receita de taxas daquele dia, sempre dentro do teto acima. Formadores designados e o robô não participam.' },
+  lip_share_pct:           { label: 'Prêmio por ordens no livro: parte da receita do dia', unit: 'pct', def: 0.2, min: 0, max: 0.9 },
+  lip_max_distance:        { label: 'Prêmio por ordens no livro: distância máxima do melhor preço', unit: 'cent', def: 5, min: 1, max: 50 },
+  referral_enabled:        { label: 'Indicação ligada', unit: 'bool', def: 0, min: 0, max: 1,
+    help: 'Desligado (padrão). Ligado: cada pessoa pode convidar amigos; quem convidou ganha uma parte das taxas pagas pelo convidado nos primeiros dias, sempre dentro do teto acima.' },
+  referral_share_pct:      { label: 'Indicação: parte das taxas do convidado', unit: 'pct', def: 0.1, min: 0, max: 0.5 },
+  referral_days:           { label: 'Indicação: por quantos dias depois do cadastro', unit: 'dias', def: 90, min: 1, max: 3650 },
+  referral_invites:        { label: 'Indicação: convites por pessoa', unit: 'n', def: 5, min: 0, max: 1000 },
   interest_enabled:        { label: 'Rendimento das Fichas (APY) ligado', unit: 'bool', def: 0, min: 0, max: 1,
     help: 'Desligado (padrão): ninguém recebe rendimento e o assunto some do site. Ligado: saldo, garantias e posições rendem a taxa abaixo, calculada todo dia e paga no último dia do mês.' },
   interest_apy:            { label: 'Rendimento ao ano (APY)', unit: 'pct', def: envNum('INTEREST_APY', 0.035), min: 0, max: 0.5 },
@@ -50,9 +62,10 @@ function parseInput(key, raw) {
   if (d.unit === 'bool') return raw === true || raw === 1 || raw === '1' || raw === 'true' ? 1 : 0;
   const n = Number(String(raw).replace(',', '.'));
   if (!Number.isFinite(n)) throw Object.assign(new Error(`Valor inválido para "${d.label}".`), { status: 400 });
-  const v = d.unit === 'fichas' ? Math.round(n * 100) : d.unit === 'pct' ? n / 100 : Math.round(n);
+  const v = d.unit === 'fichas' ? Math.round(n * 100) : d.unit === 'pct' ? n / 100 : d.unit === 'cent' ? Math.round(n * 10) / 10 : Math.round(n);
   if (v < d.min || v > d.max) {
-    const show = x => d.unit === 'fichas' ? (x / 100).toLocaleString('pt-BR') + ' Fichas' : d.unit === 'pct' ? (x * 100).toLocaleString('pt-BR') + '%' : x + ' s';
+    const show = x => d.unit === 'fichas' ? (x / 100).toLocaleString('pt-BR') + ' Fichas' : d.unit === 'pct' ? (x * 100).toLocaleString('pt-BR') + '%'
+      : d.unit === 'cent' ? x + '¢' : d.unit === 'dias' ? x + ' dias' : d.unit === 'seg' ? x + ' s' : String(x);
     throw Object.assign(new Error(`"${d.label}" precisa ficar entre ${show(d.min)} e ${show(d.max)}.`), { status: 400 });
   }
   return v;

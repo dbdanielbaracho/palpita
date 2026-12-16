@@ -9,6 +9,8 @@ const engine = require('./engine');
 const U = require('./units');
 const bot = require('./bot');
 const settings = require('./settings');
+const incentives = require('./incentives');
+const kalshi = require('./kalshi');
 
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-troque-em-producao';
@@ -74,14 +76,23 @@ async function signupAllowlist() {
 }
 async function canSignUp(email) {
   if (PUBLIC_SITE || ADMIN_EMAILS.includes(email)) return true;
-  return (await signupAllowlist()).includes(email);
+  if ((await signupAllowlist()).includes(email)) return true;
+  // v4.5: convite feito por outra pessoa (indicação)
+  return (await pool.query('SELECT 1 FROM invites WHERE email=$1', [email])).rowCount > 0;
+}
+// v4.5: quem convidou esta pessoa (indicação). Fica gravado na conta nova.
+async function inviterOf(email) {
+  const r = (await pool.query('SELECT inviter_id FROM invites WHERE email=$1', [email])).rows[0];
+  return r ? r.inviter_id : null;
 }
 
 // ---------- tempo real (Server-Sent Events) ----------
 const streams = new Set();
+const broadcastHooks = []; // v4.5: o WebSocket no formato da Kalshi também escuta as mudanças
 function broadcast(data) {
   const msg = `data: ${JSON.stringify(data)}\n\n`;
   for (const res of streams) res.write(msg);
+  for (const h of broadcastHooks) Promise.resolve(h(data)).catch(() => {});
 }
 app.get('/api/stream', (req, res) => {
   res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
@@ -147,8 +158,8 @@ app.post('/api/register', wrap(async (req, res) => {
     // Sem e-mail configurado não há como mandar o código: a conta já nasce confirmada.
     const needsCode = MAIL_ON();
     const { rows } = await pool.query(
-      'INSERT INTO users (name, email, password_hash, balance, start_balance, is_admin, email_verified) VALUES ($1,$2,$3,$4,$4,$5,$6) RETURNING id',
-      [name, email, hash, P('start_balance'), ADMIN_EMAILS.includes(email), !needsCode]);
+      'INSERT INTO users (name, email, password_hash, balance, start_balance, is_admin, email_verified, referred_by) VALUES ($1,$2,$3,$4,$4,$5,$6,$7) RETURNING id',
+      [name, email, hash, P('start_balance'), ADMIN_EMAILS.includes(email), !needsCode, await inviterOf(email)]);
     await pool.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)', [rows[0].id, welcomeText(), '#/']);
     setSession(res, rows[0]);
     const out = { ok: true, verify: needsCode };
@@ -306,9 +317,9 @@ async function oauthUser(col, sub, emailRaw, nameRaw, picture) {
     } else {
       if (!(await canSignUp(email))) return null; // site fechado: Google não cria conta de quem não foi convidado
       u = (await pool.query(
-        `INSERT INTO users (name, email, password_hash, balance, start_balance, is_admin, email_verified, ${col}, avatar_url)
-         VALUES ($1,$2,$3,$4,$4,$5,TRUE,$6,$7) RETURNING *`,
-        [name, email, 'oauth:' + crypto.randomBytes(16).toString('hex'), P('start_balance'), ADMIN_EMAILS.includes(email), sub, picture || null])).rows[0];
+        `INSERT INTO users (name, email, password_hash, balance, start_balance, is_admin, email_verified, ${col}, avatar_url, referred_by)
+         VALUES ($1,$2,$3,$4,$4,$5,TRUE,$6,$7,$8) RETURNING *`,
+        [name, email, 'oauth:' + crypto.randomBytes(16).toString('hex'), P('start_balance'), ADMIN_EMAILS.includes(email), sub, picture || null, await inviterOf(email)])).rows[0];
       await pool.query('INSERT INTO notifications (user_id, text, link) VALUES ($1,$2,$3)', [u.id, welcomeText(), '#/']);
     }
   }
@@ -475,7 +486,8 @@ function marketView(m, book) {
 app.get('/api/categories', (req, res) => res.json(CATEGORIES));
 // Parâmetros públicos (os textos do site usam estes valores, não números fixos)
 app.get('/api/config', (req, res) => res.json({ start_balance: P('start_balance'), daily_bonus: P('daily_bonus'), bot_enabled: BOT_ON(), combo_bot_enabled: COMBO_BOT_ON(), interest_enabled: !!P('interest_enabled'), interest_apy: P('interest_apy'),
-  interest_min_avg: P('interest_min_avg'), default_max_loss: P('default_max_loss'), settlement_timer_seconds: P('settlement_timer_seconds') }));
+  interest_min_avg: P('interest_min_avg'), default_max_loss: P('default_max_loss'), settlement_timer_seconds: P('settlement_timer_seconds'),
+  lip_enabled: !!P('lip_enabled'), referral_enabled: !!P('referral_enabled'), referral_share_pct: P('referral_share_pct'), referral_days: P('referral_days') }));
 
 app.get('/api/events', wrap(async (req, res) => {
   const events = (await pool.query('SELECT * FROM events ORDER BY id')).rows;
@@ -1145,6 +1157,111 @@ async function interestCatchUp() {
   for (let i = 0; i < 40 && day <= y; i++) { await runInterestDay(day); day = new Date(new Date(day + 'T12:00:00Z').getTime() + 864e5).toISOString().slice(0, 10); }
 }
 
+// ---------- v4.5: formadores designados, prêmio por ordens no livro e indicação ----------
+async function loadFeeDiscounts() {
+  const rows = (await pool.query('SELECT user_id, fee_discount FROM market_makers WHERE active=TRUE')).rows;
+  engine.setFeeDiscounts(new Map(rows.map(r => [r.user_id, Number(r.fee_discount)])));
+}
+async function runIncentives() {
+  const botId = await bot.botId(pool);
+  await incentives.snapshot(pool, botId);
+  if (!P('lip_enabled') && !P('referral_enabled')) return;
+  const yesterday = incentives.addDays(incentives.spDay(), -1);
+  let through = (await pool.query(`SELECT value FROM meta WHERE key='incentives_through'`)).rows[0]?.value;
+  if (!through) { // primeira vez ligado: começa a contar de hoje, sem pagar dias passados
+    await pool.query(`INSERT INTO meta (key, value) VALUES ('incentives_through', $1) ON CONFLICT (key) DO UPDATE SET value=$1`, [yesterday]);
+    return;
+  }
+  while (through < yesterday) {
+    const day = incentives.addDays(through, 1);
+    await tx(async client => {
+      await engine.lock(client);
+      await incentives.payDay(client, botId, day, engine.notify);
+      await client.query(`UPDATE meta SET value=$1 WHERE key='incentives_through'`, [day]);
+    });
+    through = day;
+  }
+}
+// Admin: formadores designados
+app.get('/api/admin/market-makers', auth, adminOnly, wrap(async (req, res) => {
+  const rows = (await pool.query(
+    `SELECT mm.*, u.name, u.email,
+       COALESCE((SELECT SUM(snapshots) FROM mm_compliance c WHERE c.user_id=mm.user_id AND c.day > CURRENT_DATE - 7),0)::int AS snaps7,
+       COALESCE((SELECT SUM(quoted) FROM mm_compliance c WHERE c.user_id=mm.user_id AND c.day > CURRENT_DATE - 7),0)::int AS quoted7,
+       COALESCE((SELECT SUM(market_quotes) FROM mm_compliance c WHERE c.user_id=mm.user_id AND c.day > CURRENT_DATE - 7),0)::int AS mq7
+     FROM market_makers mm JOIN users u ON u.id=mm.user_id ORDER BY u.name`)).rows;
+  res.json(rows.map(r => ({ user_id: r.user_id, name: r.name, email: r.email, fee_discount: Number(r.fee_discount), max_spread: Number(r.max_spread),
+    min_qty: Number(r.min_qty), active: r.active, note: r.note,
+    presence_7d: r.snaps7 ? r.quoted7 / r.snaps7 : null, markets_avg_7d: r.snaps7 ? r.mq7 / r.snaps7 : null })));
+}));
+app.post('/api/admin/market-makers', auth, adminOnly, wrap(async (req, res) => {
+  const b = req.body;
+  const u = (await pool.query('SELECT id FROM users WHERE email=$1 AND is_bot=FALSE', [String(b.email || '').trim().toLowerCase()])).rows[0];
+  if (!u) throw new HttpError(404, 'Ninguém cadastrado com esse e-mail.');
+  const d = Number(b.fee_discount), sp = Number(b.max_spread), mq = Number(b.min_qty);
+  if (!(d >= 0 && d <= 1)) throw new HttpError(400, 'Desconto de 0 a 100%.');
+  if (!(sp >= 1 && sp <= 50)) throw new HttpError(400, 'Spread máximo de 1 a 50¢.');
+  if (!(mq > 0 && mq <= 100000)) throw new HttpError(400, 'Quantidade mínima inválida.');
+  await pool.query(`INSERT INTO market_makers (user_id, fee_discount, max_spread, min_qty, active, note) VALUES ($1,$2,$3,$4,$5,$6)
+    ON CONFLICT (user_id) DO UPDATE SET fee_discount=$2, max_spread=$3, min_qty=$4, active=$5, note=$6`,
+    [u.id, d, sp, mq, b.active !== false, String(b.note || '').slice(0, 200)]);
+  await loadFeeDiscounts();
+  await engine.notify(pool, u.id, `Você agora é formador designado do Palpita: ${Math.round(d * 100)}% de desconto na taxa, mantendo compra e venda a no máximo ${sp}¢ de distância com pelo menos ${mq} contratos de cada lado.`, '#/premios');
+  res.status(201).json({ ok: true });
+}));
+app.delete('/api/admin/market-makers/:userId', auth, adminOnly, wrap(async (req, res) => {
+  await pool.query('DELETE FROM market_makers WHERE user_id=$1', [int(req.params.userId)]);
+  await loadFeeDiscounts();
+  res.json({ ok: true });
+}));
+// Admin: prêmios pagos e teto
+app.get('/api/admin/incentives', auth, adminOnly, wrap(async (req, res) => {
+  const botId = await bot.botId(pool);
+  const revenue = (await incentives.feeRevenue(pool, botId)).total;
+  const paid = await incentives.totalPaid(pool);
+  const days = (await pool.query(`SELECT to_char(day,'YYYY-MM-DD') AS day, kind, COUNT(*)::int AS people, SUM(amount)::bigint AS total
+    FROM incentive_payouts WHERE kind<>'marker' GROUP BY day, kind ORDER BY day DESC, kind LIMIT 60`)).rows.map(r => ({ ...r, total: Number(r.total) }));
+  res.json({ revenue, paid, cap: Math.floor(P('incentive_cap_pct') * revenue), cap_pct: P('incentive_cap_pct'), days });
+}));
+// Para testes e para pagar um dia na mão
+app.post('/api/admin/incentives/snapshot', auth, adminOnly, wrap(async (req, res) => res.json(await incentives.snapshot(pool, await bot.botId(pool)))));
+app.post('/api/admin/incentives/run', auth, adminOnly, wrap(async (req, res) => {
+  const day = String(req.body.day || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new HttpError(400, 'Informe o dia no formato AAAA-MM-DD.');
+  const botId = await bot.botId(pool);
+  const r = await tx(async client => { await engine.lock(client); return incentives.payDay(client, botId, day, engine.notify); });
+  res.json(r);
+}));
+// Pessoa: meus prêmios, meus convites
+app.get('/api/me/rewards', auth, wrap(async (req, res) => {
+  const day = incentives.spDay();
+  const mine = (await pool.query('SELECT score FROM lip_scores WHERE day=$1 AND user_id=$2', [day, req.user.id])).rows[0];
+  const all = (await pool.query('SELECT COALESCE(SUM(score),0)::float8 AS s FROM lip_scores WHERE day=$1', [day])).rows[0].s;
+  const payouts = (await pool.query(`SELECT to_char(day,'YYYY-MM-DD') AS day, kind, amount, detail FROM incentive_payouts
+    WHERE user_id=$1 AND kind<>'marker' ORDER BY day DESC, id DESC LIMIT 100`, [req.user.id])).rows.map(r => ({ ...r, amount: Number(r.amount) }));
+  const invites = (await pool.query(`SELECT i.email, i.created_at, u.name AS joined_name, u.created_at AS joined_at FROM invites i
+    LEFT JOIN users u ON u.email=i.email WHERE i.inviter_id=$1 ORDER BY i.created_at DESC`, [req.user.id])).rows;
+  const mm = (await pool.query('SELECT fee_discount, max_spread, min_qty FROM market_makers WHERE user_id=$1 AND active=TRUE', [req.user.id])).rows[0] || null;
+  res.json({ lip_enabled: !!P('lip_enabled'), lip_share_today: all > 0 && mine ? Number(mine.score) / all : 0, lip_max_distance: P('lip_max_distance'),
+    referral_enabled: !!P('referral_enabled'), referral_share_pct: P('referral_share_pct'), referral_days: P('referral_days'),
+    invites_left: Math.max(0, P('referral_invites') - invites.length), invites, payouts,
+    total: payouts.reduce((a, p) => a + p.amount, 0), market_maker: mm && { ...mm, fee_discount: Number(mm.fee_discount) } });
+}));
+app.post('/api/invites', auth, wrap(async (req, res) => {
+  if (!P('referral_enabled')) throw new HttpError(400, 'A indicação está desligada.');
+  const email = String(req.body.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpError(400, 'E-mail inválido.');
+  if ((await pool.query('SELECT 1 FROM users WHERE email=$1', [email])).rowCount) throw new HttpError(409, 'Essa pessoa já tem conta no Palpita.');
+  const n = (await pool.query('SELECT COUNT(*)::int AS n FROM invites WHERE inviter_id=$1', [req.user.id])).rows[0].n;
+  if (n >= P('referral_invites')) throw new HttpError(400, 'Você já usou todos os seus convites.');
+  const r = await pool.query('INSERT INTO invites (email, inviter_id) VALUES ($1,$2) ON CONFLICT (email) DO NOTHING', [email, req.user.id]);
+  if (!r.rowCount) throw new HttpError(409, 'Esse e-mail já foi convidado.');
+  if (MAIL_ON()) sendMail(email, `${req.user.name} convidou você para o Palpita`,
+    `<p>${String(req.user.name).replace(/[<>&]/g, '')} convidou você para o Palpita, um mercado de previsões com Fichas virtuais.</p>
+     <p><a href="${process.env.APP_URL || ''}/#/entrar">Criar minha conta</a> (use este mesmo e-mail ou entre com o Google).</p>`).catch(() => {});
+  res.status(201).json({ ok: true });
+}));
+
 // ---------- proteção da plataforma (v4.4): só intermediar, nunca perder ----------
 // Receita = taxas pagas por pessoas (não pelo robô) em mercados não anulados + taxas de combos não desfeitos.
 // Mercado anulado devolve as taxas, então elas saem da receita. Resultado do robô = valor da conta dele − base.
@@ -1162,9 +1279,10 @@ async function platformResult() {
   const interestPaid = await q('SELECT COALESCE(SUM(interest_total),0)::bigint AS v FROM users WHERE is_bot=FALSE');
   const bonusIssued = await q('SELECT COALESCE(SUM(bonus_total),0)::bigint AS v FROM users WHERE is_bot=FALSE');
   const cap = P('bot_loss_cap_pct');
-  return { revenue, fees_trades: feesTrades, fees_combos: feesCombos, bot_value: botVal, bot_baseline: baseline, bot_pnl: botPnl,
+  const incentivesPaid = await incentives.totalPaid(pool);
+  return { incentives_paid: incentivesPaid, incentive_cap: Math.floor(P('incentive_cap_pct') * revenue), revenue, fees_trades: feesTrades, fees_combos: feesCombos, bot_value: botVal, bot_baseline: baseline, bot_pnl: botPnl,
     bot_loss_limit: Math.floor(cap * revenue), bot_loss_cap_pct: cap, bot_on: BOT_ON(), combo_bot_on: COMBO_BOT_ON(),
-    interest_paid: interestPaid, bonus_issued: bonusIssued, net: revenue + botPnl - interestPaid };
+    interest_paid: interestPaid, bonus_issued: bonusIssued, net: revenue + botPnl - interestPaid - incentivesPaid };
 }
 // Tira o robô do livro: cancela as ofertas dele e retira as cotações automáticas de combos ainda abertas.
 async function withdrawBot(reason) {
@@ -1538,6 +1656,10 @@ app.get('/api/admin/stats', auth, adminOnly, wrap(async (req, res) => {
 }));
 
 // ---------- erros e SPA ----------
+// v4.5: API no formato da Kalshi (/trade-api/v2) + WebSocket (/trade-api/ws/v2) + chaves assinadas
+const kalshiApi = kalshi.mount(app, { pool, engine, placeFromBody, booksFor, marketView, broadcastHooks, broadcast, currentUser,
+  PUBLIC_SITE, HttpError, auth, wrap, tx });
+app.use('/trade-api', (req, res) => res.status(404).json({ code: 'not_found', message: 'Rota não encontrada.' }));
 app.use('/api', (req, res) => res.status(404).json({ error: 'Rota não encontrada.' }));
 app.get('/{*splat}', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 app.use((err, req, res, next) => {
@@ -1557,6 +1679,8 @@ async function scheduler() {
     if (fc.length) { console.log('Mudanças de taxa aplicadas:', fc.map(c => c.id).join(', ')); broadcast({ type: 'events' }); }
     // 0a2) Proteção da plataforma: trava de perda do robô
     await enforceBotLossCap();
+    // 0a3) Prêmios (v4.5): foto do livro e pagamento do dia anterior
+    await runIncentives();
     // 0b) Rendimento diário (APY)
     await interestCatchUp();
     // 0b2) Pedidos de cotação (RFQ) vencidos
@@ -1602,8 +1726,10 @@ async function scheduler() {
 
 init().then(async () => {
   await settings.load(pool);
-  app.listen(PORT, () => console.log(`Palpita v4.4 rodando na porta ${PORT}`));
+  const server = app.listen(PORT, () => console.log(`Palpita v4.5 rodando na porta ${PORT}`));
+  kalshiApi.attach(server);
   setInterval(scheduler, Number(process.env.SCHEDULER_MS) || 30000); scheduler();
+  await loadFeeDiscounts();
   if (BOT_ON()) await bot.refreshAll(pool);
   else { const n = await withdrawBot('mm_off'); if (n) console.log(`Robô desligado: ${n} ofertas retiradas do livro.`); }
   if (!COMBO_BOT_ON()) await pool.query(`UPDATE rfq_quotes SET status='expired' WHERE maker_id=$1 AND status='open'`, [await bot.botId(pool)]);

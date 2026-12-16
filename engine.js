@@ -15,6 +15,10 @@
 class TradeError extends Error { constructor(msg, status = 400) { super(msg); this.status = status; } }
 
 const settings = require('./settings');
+// v4.5: desconto de taxa dos formadores designados (user_id → fração perdoada). O servidor mantém este mapa.
+let feeDiscounts = new Map();
+function setFeeDiscounts(map) { feeDiscounts = map; }
+const disc = uid => 1 - (feeDiscounts.get(uid) || 0);
 const U = require('./units');
 const { q2, p1, comp, milli, costUp, costDown } = U;
 const ENGINE_LOCK = 4242; // serializa operações de negociação (consistência total)
@@ -377,12 +381,12 @@ async function placeOrder(client, p) {
     const tPrice = comp(mk.price);
     let q = q2(Math.min(order.remaining, mk.remaining));
     while (q > 0) {
-      const tf = orderFee(order, m.taker_fee_rate, q, tPrice);
+      const tf = orderFee(order, m.taker_fee_rate * disc(p.userId), q, tPrice);
       await client.query('SAVEPOINT fill');
       const oSnap = { ...order };
       const okT = await applySide(client, order, q, tPrice, tf.fee, floor);
       if (!okT) { await client.query('ROLLBACK TO SAVEPOINT fill'); Object.assign(order, oSnap); q = U.halve(q, m.fractional !== false); continue; }
-      const mf = orderFee(mk, m.maker_fee_rate, q, mk.price);
+      const mf = orderFee(mk, m.maker_fee_rate * disc(mk.user_id), q, mk.price);
       const mkSnap = { ...mk };
       const okM = await applySide(client, mk, q, mk.price, mf.fee, floor);
       if (!okM) {
@@ -929,4 +933,4 @@ async function applyDueFeeChanges(client) {
   return out;
 }
 
-module.exports = { cancelOrderRow, FEE_TYPES, FEE_TYPE_LABEL, MAX_MULT, feeRates, checkFee, eventFee, refreshEventFees, applyFeeChange, applyDueFeeChanges, raiseFloor, floorOf, determineMarket, finalizeMarket, disputeMarket, amendMarket, rejectDisputes, finalizeDue, voidMarket, orderGroupAction, orderGroupView, exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };
+module.exports = { setFeeDiscounts, cancelOrderRow, FEE_TYPES, FEE_TYPE_LABEL, MAX_MULT, feeRates, checkFee, eventFee, refreshEventFees, applyFeeChange, applyDueFeeChanges, raiseFloor, floorOf, determineMarket, finalizeMarket, disputeMarket, amendMarket, rejectDisputes, finalizeDue, voidMarket, orderGroupAction, orderGroupView, exchangeStatus, checkExchange, setExchangePause, makerFeeReserve, settleCombos, moveBalance, notify, scalarYesPayout, amendOrder, expireOrders, feeExact, placeOrder, cancelOrder, cancelAllOrders, closeMarket, settleMarket, orderBook, quote, fee, TradeError, lock };

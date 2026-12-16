@@ -536,9 +536,9 @@ async function pageMarket(id, params) {
 async function pagePortfolio() {
   if (!me) { location.hash = '#/entrar'; return; }
   const render = async () => {
-    const [p, orders, keys] = await Promise.all([api('/portfolio'), api('/orders?status=open'), api('/keys')]);
+    const [p, orders, keys, kkeys] = await Promise.all([api('/portfolio'), api('/orders?status=open'), api('/keys'), api('/kalshi-keys')]);
     app.innerHTML = `
-      <h1>Carteira</h1><p class="sub">Suas Fichas, posições, ordens e histórico.</p>
+      <h1>Carteira</h1><p class="sub">Suas Fichas, posições, ordens e histórico. <a href="#/premios" class="link">Prêmios e convites</a></p>
       <div class="stats">
         <div class="card stat"><div class="lbl">Disponível</div><div class="val">${F(p.balance)}</div></div>
         <div class="card stat"><div class="lbl">Garantia em ordens</div><div class="val">${F(p.reserved)}</div></div>
@@ -580,7 +580,19 @@ async function pagePortfolio() {
         ${keys.length ? `<table><tbody>${keys.map(k => `<tr><td><code>${esc(k.prefix)}…</code></td><td class="muted">Criada ${fmtDT(k.created_at)}${k.last_used_at ? ' · usada ' + fmtDT(k.last_used_at) : ''}</td>
           <td class="num"><button class="btn btn-ghost btn-sm" data-delkey="${k.id}">Apagar</button></td></tr>`).join('')}</tbody></table>` : ''}
         <button class="btn btn-primary" id="mkKey" style="margin-top:10px">Gerar nova chave</button>
+        <h3 style="margin-top:22px">Chaves no formato da Kalshi</h3>
+        <p class="sub small">Para robôs feitos para a Kalshi: troque o endereço base por <code>${esc(location.origin)}/trade-api/v2</code> (e o WebSocket por <code>${esc(location.origin.replace('http', 'ws'))}/trade-api/ws/v2</code>). As requisições são assinadas com a sua chave privada (RSA-PSS ou Ed25519), como na Kalshi. Mercados usam o código <code>PAL-M&lt;número&gt;</code>.</p>
+        <div id="newKKey"></div>
+        ${kkeys.length ? `<table><tbody>${kkeys.map(k => `<tr><td><code>${esc(k.id)}</code><div class="small muted">${esc(k.name || '')} · ${k.kind === 'ed25519' ? 'Ed25519' : 'RSA'}</div></td><td class="muted">Criada ${fmtDT(k.created_at)}${k.last_used_at ? ' · usada ' + fmtDT(k.last_used_at) : ''}</td>
+          <td class="num"><button class="btn btn-ghost btn-sm" data-delkkey="${k.id}">Apagar</button></td></tr>`).join('')}</tbody></table>` : ''}
+        <div class="admin-row" style="margin-top:10px"><button class="btn btn-primary" data-mkkkey="rsa">Gerar chave RSA</button><button class="btn btn-ghost" data-mkkkey="ed25519">Gerar chave Ed25519</button></div>
       </div>`;
+    $$('[data-delkkey]').forEach(b => b.onclick = async () => { await api('/kalshi-keys/' + b.dataset.delkkey, { method: 'DELETE' }); render(); });
+    $$('[data-mkkkey]').forEach(b => b.onclick = async () => {
+      try { const k = await api('/kalshi-keys', { method: 'POST', body: { kind: b.dataset.mkkkey, name: 'Robô' } }); await render();
+        $('#newKKey').innerHTML = `<div class="keybox">Guarde agora a chave privada — o Palpita não fica com ela e não mostra de novo.<br>KALSHI-ACCESS-KEY: <code>${esc(k.id)}</code><pre style="white-space:pre-wrap;font-size:11px">${esc(k.private_key)}</pre></div>`; }
+      catch (e) { toast(e.message); }
+    });
     $$('[data-cancel]').forEach(b => b.onclick = async () => { try { await api('/orders/' + b.dataset.cancel, { method: 'DELETE' }); toast('Ordem cancelada.'); await refreshMe(); render(); } catch (e) { toast(e.message); } });
     $$('[data-sellcombo]').forEach(b => b.onclick = async () => {
       try {
@@ -829,7 +841,7 @@ async function pageAdmin() {
     const inAWeek = new Date(Date.now() + 7 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
     app.innerHTML = `
       <h1>Painel do administrador</h1>
-      <div class="admin-row" style="margin-bottom:14px"><a class="btn btn-ghost" href="#/admin/taxas">Séries e taxas</a><a class="btn btn-ghost" href="#/admin/parametros">Parâmetros da plataforma</a></div>
+      <div class="admin-row" style="margin-bottom:14px"><a class="btn btn-ghost" href="#/admin/taxas">Séries e taxas</a><a class="btn btn-ghost" href="#/admin/parametros">Parâmetros da plataforma</a><a class="btn btn-ghost" href="#/admin/premios">Formadores e prêmios</a></div>
       <div class="stats">
         <div class="card stat"><div class="lbl">Usuários</div><div class="val">${nq(stats.users)}</div></div>
         <div class="card stat"><div class="lbl">Negócios</div><div class="val">${nq(stats.trades)}</div></div>
@@ -1096,8 +1108,8 @@ async function pageAdminFees() {
 async function pageAdminSettings() {
   if (!me?.is_admin) { app.innerHTML = '<div class="empty">Apenas administradores.</div>'; return; }
   current = { kind: 'admin' };
-  const show = (s, v) => s.unit === 'bool' ? (Number(v) ? 'Ligado' : 'Desligado') : s.unit === 'fichas' ? nf(v / 100, 2) : s.unit === 'pct' ? nf(v * 100, 2) : String(v);
-  const unitLbl = { fichas: 'Fichas', pct: '%', seg: 'segundos' };
+  const show = (s, v) => s.unit === 'bool' ? (Number(v) ? 'Ligado' : 'Desligado') : s.unit === 'fichas' ? nf(v / 100, 2) : s.unit === 'pct' ? nf(v * 100, 2) : s.unit === 'cent' ? nf(v, 1) : String(v);
+  const unitLbl = { fichas: 'Fichas', pct: '%', seg: 'segundos', cent: '¢', dias: 'dias', n: 'quantidade' };
   const field = s => s.unit === 'bool'
     ? `<div style="grid-column:1/-1"><label class="check" style="display:flex;gap:10px;align-items:center;font-weight:600">
         <input type="checkbox" id="p_${s.key}" data-key="${s.key}" style="width:auto" ${s.value ? 'checked' : ''}> ${esc(s.label)}</label>
@@ -1118,6 +1130,7 @@ async function pageAdminSettings() {
         <div class="kv"><span>Receita de taxas (combos)</span><b>${F(rv.fees_combos)}</b></div>
         <div class="kv"><span>Resultado do robô e do formador de combos</span><b class="${cls(rv.bot_pnl)}">${rv.bot_baseline === null ? 'nunca ligado' : SF(rv.bot_pnl)}</b></div>
         <div class="kv"><span>Rendimento pago</span><b>${F(rv.interest_paid)}</b></div>
+        <div class="kv"><span>Prêmios pagos (liquidez + indicação), sempre dentro do teto de ${F(rv.incentive_cap)}</span><b>${F(rv.incentives_paid)}</b></div>
         <div class="kv"><span>Resultado líquido</span><b class="${cls(rv.net)}">${SF(rv.net)}</b></div>
         ${rv.bot_on || rv.combo_bot_on ? `<div class="kv"><span>Trava: o robô é desligado sozinho se perder mais que</span><b>${F(rv.bot_loss_limit)} Fichas</b></div>` : ''}
         <p class="small muted">Taxas de mercados anulados não contam (foram devolvidas). Bônus diário distribuído até hoje: ${F(rv.bonus_issued)} Fichas (promoção, fora do resultado).</p>
@@ -1138,6 +1151,77 @@ async function pageAdminSettings() {
       if (!Object.keys(body).length) { toast('Nada mudou.'); return; }
       try { const out = await api('/admin/settings', { method: 'POST', body }); cfg = await api('/config');
         toast(`${out.changed} parâmetro(s) salvo(s).`); render(); } catch (err) { $('#pErr').textContent = err.message; } };
+  };
+  await render();
+}
+
+// v4.5: prêmios (liquidez e indicação) e convites
+async function pageRewards() {
+  if (!me) { location.hash = '#/entrar'; return; }
+  current = { kind: 'rewards' };
+  const render = async () => {
+    const r = await api('/me/rewards');
+    const kindLbl = { liquidity: 'Ordens no livro', referral: 'Indicação' };
+    app.innerHTML = `<div class="crumbs"><a href="#/carteira">Carteira</a> › Prêmios</div>
+      <h1>Prêmios e convites</h1>
+      <p class="sub">Os prêmios saem só de uma parte das taxas que a Palpita recebe. São pagos uma vez por dia, sobre o dia anterior.</p>
+      ${r.market_maker ? `<div class="card section"><h2>Você é formador designado</h2>
+        <p>Desconto de <b>${nf(r.market_maker.fee_discount * 100, 0)}%</b> em todas as taxas. Em troca, mantenha compra e venda a no máximo <b>${nf(r.market_maker.max_spread, 1)}¢</b> de distância, com pelo menos <b>${nq(r.market_maker.min_qty)}</b> contratos de cada lado. Formadores designados não recebem o prêmio por ordens no livro (como na Kalshi).</p></div>` : ''}
+      <div class="stats"><div class="card stat"><div class="lbl">Recebido em prêmios</div><div class="val">${F(r.total)}</div></div>
+        ${r.lip_enabled ? `<div class="card stat"><div class="lbl">Sua parte dos pontos hoje</div><div class="val">${nf(r.lip_share_today * 100, 1)}%</div></div>` : ''}</div>
+      <div class="card section"><h2>Prêmio por ordens no livro</h2>
+        ${r.lip_enabled ? `<p>Deixe ordens limitadas paradas no livro, perto do melhor preço. Várias vezes por hora o livro é conferido: cada ordem ganha pontos = contratos × proximidade (cheio no melhor preço do seu lado, caindo até zero a ${nf(r.lip_max_distance, 1)}¢ de distância). Só contam mercados abertos com ofertas dos dois lados. No dia seguinte, a parte das taxas reservada para o prêmio é dividida pelos pontos.</p>`
+          : '<p class="muted">Desligado no momento.</p>'}</div>
+      <div class="card section"><h2>Convide amigos</h2>
+        ${r.referral_enabled ? `<p>Quem você convidar pode criar conta com o e-mail convidado (ou entrar com o Google usando esse e-mail). Você recebe <b>${nf(r.referral_share_pct * 100, 0)}%</b> das taxas que a pessoa pagar nos primeiros <b>${r.referral_days} dias</b>.</p>
+          ${r.invites_left ? `<form id="fInv" class="admin-row"><input id="invEmail" type="email" placeholder="email@exemplo.com" required style="flex:1;min-width:200px"><button class="btn btn-primary">Convidar</button></form>
+          <p class="small muted">Você ainda tem ${r.invites_left} convite(s).</p>` : '<p class="muted">Você já usou todos os seus convites.</p>'}`
+          : '<p class="muted">Desligado no momento.</p>'}
+        ${r.invites.length ? `<div class="table-wrap"><table><thead><tr><th>E-mail</th><th>Convidado em</th><th>Situação</th></tr></thead><tbody>
+          ${r.invites.map(i => `<tr><td>${esc(i.email)}</td><td>${fmtDT(i.created_at)}</td><td>${i.joined_name ? `<span class="pos">Entrou (${esc(i.joined_name)})</span>` : '<span class="muted">Ainda não entrou</span>'}</td></tr>`).join('')}</tbody></table></div>` : ''}</div>
+      <div class="card section"><h2>Prêmios recebidos</h2>
+        ${r.payouts.length ? `<div class="table-wrap"><table><thead><tr><th>Dia</th><th>Tipo</th><th class="num">Fichas</th><th></th></tr></thead><tbody>
+          ${r.payouts.map(p => `<tr><td>${p.day.split('-').reverse().join('/')}</td><td>${kindLbl[p.kind] || p.kind}</td><td class="num pos">${F(p.amount)}</td><td class="small muted">${esc(p.detail || '')}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Nenhum prêmio ainda.</p>'}</div>`;
+    const f = $('#fInv');
+    if (f) f.onsubmit = async e => { e.preventDefault();
+      try { await api('/invites', { method: 'POST', body: { email: $('#invEmail').value } }); toast('Convite enviado.'); render(); } catch (err) { toast(err.message); } };
+  };
+  await render();
+}
+
+async function pageAdminRewards() {
+  if (!me?.is_admin) { app.innerHTML = '<div class="empty">Apenas administradores.</div>'; return; }
+  current = { kind: 'admin' };
+  const render = async () => {
+    const [mms, inc] = await Promise.all([api('/admin/market-makers'), api('/admin/incentives')]);
+    const kindLbl = { liquidity: 'Ordens no livro', referral: 'Indicação' };
+    app.innerHTML = `<div class="crumbs"><a href="#/admin">Painel</a> › Formadores e prêmios</div>
+      <h1>Formadores designados e prêmios</h1>
+      <p class="muted">Como na Kalshi: formadores designados ganham desconto na taxa em troca de manter compra e venda no livro. Os prêmios (ordens no livro e indicação) ligam e desligam em <a href="#/admin/parametros" class="link">Parâmetros</a> e saem só da receita de taxas: o total pago nunca passa do teto.</p>
+      <div class="stats"><div class="card stat"><div class="lbl">Receita de taxas</div><div class="val">${F(inc.revenue)}</div></div>
+        <div class="card stat"><div class="lbl">Teto de prêmios (${nf(inc.cap_pct * 100, 0)}%)</div><div class="val">${F(inc.cap)}</div></div>
+        <div class="card stat"><div class="lbl">Já pago</div><div class="val">${F(inc.paid)}</div></div></div>
+      <div class="card section"><h2>Formadores designados</h2>
+        ${mms.length ? `<div class="table-wrap"><table><thead><tr><th>Pessoa</th><th class="num">Desconto</th><th class="num">Spread máx.</th><th class="num">Qtd. mín.</th><th class="num">Presença (7 dias)</th><th class="num">Mercados em média</th><th></th></tr></thead><tbody>
+          ${mms.map(m => `<tr><td>${esc(m.name)}<div class="small muted">${esc(m.email)}${m.active ? '' : ' · inativo'}</div></td><td class="num">${nf(m.fee_discount * 100, 0)}%</td><td class="num">${nf(m.max_spread, 1)}¢</td><td class="num">${nq(m.min_qty)}</td>
+            <td class="num ${m.presence_7d === null ? '' : m.presence_7d >= 0.8 ? 'pos' : 'neg'}">${m.presence_7d === null ? '—' : nf(m.presence_7d * 100, 0) + '%'}</td><td class="num">${m.markets_avg_7d === null ? '—' : nf(m.markets_avg_7d, 1)}</td>
+            <td class="num"><button class="btn btn-ghost btn-sm" data-delmm="${m.user_id}">Remover</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Nenhum formador designado.</p>'}
+        <form id="fMM" class="form-grid" style="margin-top:14px">
+          <div><label for="mmEmail">E-mail da pessoa</label><input id="mmEmail" type="email" required></div>
+          <div><label for="mmDisc">Desconto na taxa (%)</label><input id="mmDisc" type="number" step="any" value="50" min="0" max="100"></div>
+          <div><label for="mmSpread">Spread máximo (¢)</label><input id="mmSpread" type="number" step="any" value="6" min="1" max="50"></div>
+          <div><label for="mmQty">Contratos mínimos de cada lado</label><input id="mmQty" type="number" step="any" value="10" min="1"></div>
+          <div style="grid-column:1/-1"><button class="btn btn-primary">Salvar formador</button> <span class="err" id="mmErr"></span></div>
+        </form>
+        <p class="small muted">Presença = parte das conferências do livro em que a pessoa cumpriu as regras em pelo menos um mercado. Abaixo de 80% vale conversar ou remover.</p></div>
+      <div class="card section"><h2>Prêmios pagos por dia</h2>
+        ${inc.days.length ? `<div class="table-wrap"><table><thead><tr><th>Dia</th><th>Tipo</th><th class="num">Pessoas</th><th class="num">Fichas</th></tr></thead><tbody>
+          ${inc.days.map(d => `<tr><td>${d.day.split('-').reverse().join('/')}</td><td>${kindLbl[d.kind] || d.kind}</td><td class="num">${d.people}</td><td class="num">${F(d.total)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Nenhum prêmio pago ainda.</p>'}</div>`;
+    $$('[data-delmm]').forEach(b => b.onclick = async () => { try { await api('/admin/market-makers/' + b.dataset.delmm, { method: 'DELETE' }); toast('Removido.'); render(); } catch (e) { toast(e.message); } });
+    $('#fMM').onsubmit = async e => { e.preventDefault();
+      try { await api('/admin/market-makers', { method: 'POST', body: { email: $('#mmEmail').value.trim(), fee_discount: Number($('#mmDisc').value) / 100,
+        max_spread: Number($('#mmSpread').value), min_qty: Number($('#mmQty').value) } }); toast('Formador salvo.'); render(); }
+      catch (err) { $('#mmErr').textContent = err.message; } };
   };
   await render();
 }
@@ -1171,6 +1255,8 @@ function pageHelp() {
     <p>Junte de 2 a 10 previsões de eventos diferentes. O combo paga 100¢ por contrato se todas as pernas acertarem e 0 se qualquer uma errar. Você pede cotação e, como na Kalshi, qualquer participante pode cotar${cfg.combo_bot_enabled ? ', além do formador automático' : ''}. Você escolhe a melhor cotação e o lado: Sim (todas acertam) ou Não (alguma erra). ${cfg.combo_bot_enabled ? 'Combos fechados com o formador automático podem ser vendidos de volta a ele; os fechados com outra pessoa ficam até o resultado.' : 'O combo fica até o resultado.'}</p>
     ${cfg.interest_enabled ? `<h2>Rendimento (APY)</h2>
     <p>Como na Kalshi, seu saldo, suas garantias e suas posições rendem <b>${nf(cfg.interest_apy * 100, 2)}% ao ano</b>. O rendimento é calculado todo dia pelo valor da carteira e pago no último dia do mês, para quem teve saldo médio de pelo menos ${F(cfg.interest_min_avg)} Fichas. Rendimento não conta como lucro no ranking.</p>` : ''}
+    ${cfg.lip_enabled || cfg.referral_enabled ? `<h2>Prêmios</h2>
+    <p>Os prêmios saem só de uma parte das taxas que a Palpita recebe e são pagos uma vez por dia. ${cfg.lip_enabled ? 'Quem deixa ordens no livro perto do melhor preço ganha pontos e divide o prêmio por ordens no livro. ' : ''}${cfg.referral_enabled ? `Quem convida um amigo recebe ${nf(cfg.referral_share_pct * 100, 0)}% das taxas que ele pagar nos primeiros ${cfg.referral_days} dias. ` : ''}Veja em <a href="#/premios" class="link">Prêmios e convites</a>.</p>` : ''}
     <h2>Garantia (colateral)</h2>
     <p>Ao colocar uma ordem limitada de compra, o valor máximo (preço × contratos) fica travado como garantia. Ao executar ou cancelar, o que sobrar volta para o seu saldo. Vendas de contratos que você já tem não travam garantia.</p>
     <h2>Taxas (fórmula da Kalshi)</h2>
@@ -1214,6 +1300,19 @@ GET    /api/orders?status=open           suas ordens
 DELETE /api/orders/{id}                  cancelar
 GET    /api/portfolio                    saldo, posições, negócios
 GET    /api/stream                       eventos em tempo real (SSE)</pre>
+    <h2>API no formato da Kalshi</h2>
+    <p>Robôs feitos para a Kalshi funcionam aqui trocando só o endereço base. Gere a chave em Carteira › Chaves no formato da Kalshi e assine cada requisição como na Kalshi (cabeçalhos KALSHI-ACCESS-KEY, KALSHI-ACCESS-TIMESTAMP e KALSHI-ACCESS-SIGNATURE). Valores em "dólares" são Fichas.</p>
+    <pre>GET    /trade-api/v2/exchange/status
+GET    /trade-api/v2/markets[?event_ticker=&amp;status=open&amp;tickers=]
+GET    /trade-api/v2/markets/PAL-M{id}
+GET    /trade-api/v2/markets/PAL-M{id}/orderbook
+GET    /trade-api/v2/markets/trades?ticker=
+GET    /trade-api/v2/events · /events/PAL-E{id} · /series/{código}
+GET    /trade-api/v2/portfolio/balance · /positions · /orders · /fills
+POST   /trade-api/v2/portfolio/events/orders   {"ticker","side":"bid|ask","count":"10.00","price":"0.5600","time_in_force":"good_till_canceled"}
+POST   /trade-api/v2/portfolio/orders          formato antigo: {"ticker","side":"yes|no","action":"buy|sell","count","yes_price"}
+DELETE /trade-api/v2/portfolio/events/orders/{id}
+WS     /trade-api/ws/v2   canais orderbook_delta, ticker, trade e fill</pre>
   </div>`;
 }
 
@@ -1246,6 +1345,8 @@ async function route() {
     else if (path === '/admin') await pageAdmin();
     else if (path === '/admin/taxas') await pageAdminFees();
     else if (path === '/admin/parametros') await pageAdminSettings();
+    else if (path === '/admin/premios') await pageAdminRewards();
+    else if (path === '/premios') await pageRewards();
     else app.innerHTML = '<div class="empty">Página não encontrada.</div>';
   } catch (e) { app.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   window.scrollTo(0, 0);
